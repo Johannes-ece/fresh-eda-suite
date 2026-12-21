@@ -78,6 +78,26 @@ docker run --rm -it -v "$PWD:/work" fresh-eda-suite:patched
 The image adds bash, coreutils, make and a C++ compiler to the suite. Apptainer can build a
 SIF from the loaded image (`apptainer build fes.sif docker-daemon://fresh-eda-suite:patched`).
 
+### Per-tool bundles
+
+For machines that fetch tools per job: one relocatable `.tar.xz` per tool and version, with
+`bin/` and every library except glibc, libgcc_s and libstdc++ (in `lib/`, found through
+`$ORIGIN` RUNPATHs). They are built in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28), not
+from the Nix build; OpenROAD is built with Bazel on the CI runner and needs glibc 2.28 as well.
+Each bundle is smoke-tested in clean `ubuntu:20.04` and `ubuntu:22.04` containers. Tools: Icarus
+(patched, PGO), Verilator, Yosys with its slang front end, Magic, Netgen, KLayout (batch use:
+Ruby and Python, no Qt script binding), OpenROAD with OpenSTA (without and with
+`patches/openroad`).
+
+```sh
+tar -xJf fes-yosys-<version>.tar.xz
+export PATH="$PWD/fes-yosys-<version>/bin:$PATH"
+```
+
+The [bundles workflow](.github/workflows/bundles.yml) runs on request; given a tag it publishes
+the bundles, their `.sha256` files and `tumgrid-tool-builds.yaml` (tool, version, sha256,
+bin_dirs) as a prerelease. Verilator needs a host C++ compiler and `make` to build models.
+
 ## The lock file
 
 [`suite.lock`](suite.lock) (TOML) lists per tool: the upstream repository, the tracked branch,
@@ -106,9 +126,23 @@ The Nix base (compilers, libraries, the recipes we start from) is the `nixpkgs` 
   refreshed here.
 
 Current queue: [`patches/iverilog`](patches/iverilog), the seven commits of the fork branch
-`claude/sdf-speed-2` for faster SDF gate-level simulation. The first two are also
-[steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131); the list is in
+`claude/sdf-speed-2` for faster SDF gate-level simulation (the first two are also
+[steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131)), and
+[`patches/openroad`](patches/openroad), the one detailed-router commit of the fork branch
+`claude/gallant-euler-wdi9m1` that applies to the locked OpenROAD; the others conflict and wait
+for that branch's rebase. The list, with the conflicts, is in
 [`patches/README.md`](patches/README.md).
+
+### Icarus with PGO and LTO
+
+The patched variant builds Icarus with profile-guided and link-time optimisation
+([`pgo/build_pgo.sh`](pgo/build_pgo.sh)): an instrumented build is trained on a synthetic,
+public SDF gate-level workload ([`pgo/gen_gls.py`](pgo/gen_gls.py) with the cell library
+[`pgo/cells.v`](pgo/cells.v): conditional module paths, UDPs, timing checks, `$realtime`
+monitors, INTERCONNECT delays), then rebuilt with `-fprofile-use -flto`. `suite.lock` switches
+it (`pgo = true`); `<variant>-iverilog-nopgo` and `-pgo` are there for comparison. CI's
+`gls-bench` job times the builds on a larger workload of the same generator (another seed) and
+requires equal checksums.
 
 ## Tests
 

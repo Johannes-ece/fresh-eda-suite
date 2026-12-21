@@ -154,7 +154,10 @@ build_klayout() {
   # The interpreters' own libraries, so DRC (Ruby) and Python scripts work on any host: every
   # directory of Ruby's load path (rubygems included) goes to lib/rubylib/<n>, and RUBYLIB
   # lists them in the same order.
-  cp -r /usr/lib64/python3.12 "$prefix/lib/python3.12"
+  # Python: this build's platlibdir is lib64, so the home needs lib64/python3.12; KLayout
+  # replaces PYTHONHOME with its own guess unless KLAYOUT_PYTHONHOME is set.
+  mkdir -p "$prefix/lib64"
+  cp -r /usr/lib64/python3.12 "$prefix/lib64/python3.12"
   local dir index=0 rubylib=""
   while read -r dir; do
     [ -d "$dir" ] || continue
@@ -165,7 +168,7 @@ build_klayout() {
     index=$((index + 1))
   done < <(ruby -e 'puts $LOAD_PATH')
   fes_wrapper "$prefix" klayout lib/klayout "RUBYLIB=\"$rubylib\"" \
-    'PYTHONHOME="$root"' 'QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"'
+    'KLAYOUT_PYTHONHOME="$root"' 'QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"'
   mkdir -p "$prefix/lib/qt5/plugins"
   cp -r /usr/lib64/qt5/plugins/platforms "$prefix/lib/qt5/plugins/"
   echo '[Paths]
