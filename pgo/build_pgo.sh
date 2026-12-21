@@ -60,7 +60,10 @@ make distclean >/dev/null
 # configure's own test programs were instrumented too; their profiles would not match the next
 # configure's test programs (a coverage mismatch is an error), so drop them.
 find "$pgo_dir" -name '*conftest*' -delete
+# Generated sources (gperf, bison) are made again after the clean; where GCC finds that a
+# function's source moved it warns and builds that function without its profile.
 use="-fprofile-use=$pgo_dir -fprofile-partial-training -Wno-missing-profile"
+use="$use -Wno-error=coverage-mismatch"
 lto="-flto=auto -ffat-lto-objects"
 ./configure --prefix="$prefix" "$@" \
   CFLAGS="-std=gnu17 -O2 $use $lto $extra" CXXFLAGS="-O2 $use $lto $extra" \

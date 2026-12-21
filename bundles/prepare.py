@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -50,7 +51,9 @@ def main() -> int:
     src = args.src
     src.mkdir(parents=True, exist_ok=True)
     git("init", "-q", cwd=src)
-    git("fetch", "-q", "--depth", "1", entry["repo"], entry["rev"], cwd=src)
+    # A named remote: relative submodule URLs (OpenROAD's OpenSTA) resolve against it.
+    git("remote", "add", "origin", entry["repo"], cwd=src)
+    git("fetch", "-q", "--depth", "1", "origin", entry["rev"], cwd=src)
     git("checkout", "-q", "FETCH_HEAD", cwd=src)
     git("submodule", "update", "-q", "--init", "--recursive", "--depth", "1", cwd=src)
 
@@ -67,6 +70,12 @@ def main() -> int:
         version += "-pgo"
     version = re.sub(r"[^A-Za-z0-9._-]", "-", version)
     name = f"fes-{args.tool}-{version}"
+    if args.tool == "iverilog":
+        # Icarus takes its version tag from git when .git exists; a shallow clone has no tags,
+        # so give it the locked describe string and no .git (as in the Nix build).
+        tag = describe + (f"+fes.{len(patches)}" if patches else "") + ("+pgo" if pgo else "")
+        (src / "release_tag.h").write_text(f'#define VERSION_TAG "{tag}"\n')
+        shutil.rmtree(src / ".git")
     print(f"{name} (rev {entry['rev'][:12]}, {len(patches)} patches, pgo {pgo})")
     if args.github_output:
         with args.github_output.open("a") as out:

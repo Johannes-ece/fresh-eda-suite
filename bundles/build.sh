@@ -24,6 +24,8 @@ prefix="/opt/fes/$name"
 jobs=$(nproc)
 python=/opt/python/cp312-cp312/bin/python3
 export PATH="/opt/python/cp312-cp312/bin:$PATH"
+# The source is mounted from the runner with another owner; let the tools' git queries work.
+git config --global --add safe.directory '*'
 
 dnf_install() {
   dnf install -y -q "$@" >/dev/null
