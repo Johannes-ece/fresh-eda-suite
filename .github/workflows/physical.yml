@@ -13,9 +13,10 @@ permissions:
   contents: read
   id-token: write
 
+# Long builds: a new push waits for the running one instead of cancelling it.
 concurrency:
   group: physical-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   NIX_CONFIG: |
