@@ -57,6 +57,9 @@ find "$pgo_dir" -name '*.gcda' | wc -l | sed 's/^/pgo: profile files: /'
 
 echo "pgo: step 3, optimised build"
 make distclean >/dev/null
+# configure's own test programs were instrumented too; their profiles would not match the next
+# configure's test programs (a coverage mismatch is an error), so drop them.
+find "$pgo_dir" -name '*conftest*' -delete
 use="-fprofile-use=$pgo_dir -fprofile-partial-training -Wno-missing-profile"
 lto="-flto=auto -ffat-lto-objects"
 ./configure --prefix="$prefix" "$@" \
