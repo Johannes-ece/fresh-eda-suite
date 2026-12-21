@@ -139,14 +139,16 @@ jobs:
           tar -C "$RUNNER_TEMP/tb" -I zstd -xf tarball/*.tar.zst
           docker run --rm --security-opt seccomp=unconfined \
             -v "$RUNNER_TEMP/tb/fresh-eda-suite:/opt/fresh-eda-suite:ro" \
-            -v "$PWD/tests/smoke:/smoke:ro" -e FES_DEBUG=1 \
+            -v "$PWD/tests/smoke:/smoke:ro" \
             debian:stable-slim bash -c \
-            'PATH=/opt/fresh-eda-suite/bin:$PATH /smoke/run.sh /tmp/smoke'
+            'FES_DEBUG=1 /opt/fresh-eda-suite/bin/yosys -V &&
+             PATH=/opt/fresh-eda-suite/bin:$PATH /smoke/run.sh /tmp/smoke'
       - name: Smoke tests, tarball on the host through bwrap
         continue-on-error: true
         run: |
-          FES_RUNNER=bwrap FES_DEBUG=1 PATH="$RUNNER_TEMP/tb/fresh-eda-suite/bin:$PATH" \
-            tests/smoke/run.sh "$RUNNER_TEMP/smoke-bwrap"
+          export PATH="$RUNNER_TEMP/tb/fresh-eda-suite/bin:$PATH" FES_RUNNER=bwrap
+          FES_DEBUG=1 yosys -V
+          tests/smoke/run.sh "$RUNNER_TEMP/smoke-bwrap"
       - uses: actions/upload-artifact@v4
         with:
           name: fresh-eda-suite-${{ matrix.variant }}-x86_64-linux

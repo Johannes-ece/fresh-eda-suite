@@ -1,10 +1,12 @@
 # EQY, the equivalence checking front end of Yosys. Not in nixpkgs. Its three Yosys plugins are
 # built with the suite's yosys-config; the script finds them next to itself, and finds Yosys,
-# SymbiYosys and the solvers on the PATH its wrapper sets.
+# SymbiYosys, make (it runs its strategies through a generated Makefile) and the solvers on the
+# PATH its wrapper sets.
 {
   lib,
   stdenv,
   bash,
+  gnumake,
   makeWrapper,
   python3,
   yosys,
@@ -41,7 +43,12 @@ stdenv.mkDerivation {
   '';
 
   postFixup = ''
-    wrapProgram $out/bin/eqy --prefix PATH : ${lib.makeBinPath [ sby ]}:${solverPath}
+    wrapProgram $out/bin/eqy --prefix PATH : ${
+      lib.makeBinPath [
+        sby
+        gnumake
+      ]
+    }:${solverPath}
   '';
 
   meta = {
