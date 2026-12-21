@@ -26,6 +26,12 @@
         "yices"
         "z3"
       ];
+      # Physical design (P2): packages of their own, not yet in suite, tarball or image.
+      physicalNames = [
+        "klayout"
+        "magic"
+        "netgen"
+      ];
 
       locked = import ./nix/lock.nix {
         inherit lib;
@@ -72,8 +78,15 @@
 
           variantPackages =
             name: v:
-            lib.listToAttrs (map (tool: lib.nameValuePair "${name}-${tool}" v.set.${tool}) toolNames)
+            lib.listToAttrs (
+              map (tool: lib.nameValuePair "${name}-${tool}" v.set.${tool}) (toolNames ++ physicalNames)
+            )
             // {
+              "${name}-physical" = pkgs.buildEnv {
+                name = "fresh-eda-suite-${name}-physical";
+                paths = map (tool: v.set.${tool}) physicalNames;
+                pathsToLink = [ "/bin" ];
+              };
               "${name}-suite" = v.suite;
               "${name}-tarball" = v.tarball;
               "${name}-image" = v.image;

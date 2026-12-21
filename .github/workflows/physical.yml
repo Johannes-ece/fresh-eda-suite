@@ -1,0 +1,89 @@
+# fresh-eda-suite physical design tools (phase P2), separate from the core CI so a failure here
+# does not hide the state of the core. KLayout, Magic and Netgen build with Nix from suite.lock.
+# OpenROAD builds only with Bazel since 1 November 2026; the experiment builds the locked commit
+# with bazelisk (OpenROAD's .bazelrc reads the project's anonymous remote cache).
+name: physical
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: physical-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NIX_CONFIG: |
+    max-jobs = auto
+    cores = 0
+
+jobs:
+  nix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [baseline-klayout, baseline-magic, baseline-netgen]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/nix-installer-action@v23
+        with:
+          determinate: false
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          diagnostic-endpoint: ""
+      - name: Build ${{ matrix.target }}
+        run: nix build --print-build-logs .#${{ matrix.target }}
+      - name: Version and a batch run
+        run: |
+          ls result/bin
+          case ${{ matrix.target }} in
+            *klayout) QT_QPA_PLATFORM=offscreen result/bin/klayout -v ;;
+            *magic) printf 'puts [version]\nquit -noprompt\n' \
+                      | result/bin/magic -dnull -noconsole -norcfile ;;
+            *netgen) printf 'quit\n' | result/bin/netgen -batch ;;
+          esac
+
+  openroad-bazel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Check out the locked OpenROAD commit
+        run: |
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("suite.lock", "rb"))["external"]["openroad"]["rev"])')
+          echo "OpenROAD $rev"
+          git init -q openroad
+          git -C openroad remote add origin https://github.com/The-OpenROAD-Project/OpenROAD
+          git -C openroad fetch -q --depth 1 origin "$rev"
+          git -C openroad checkout -q FETCH_HEAD
+          git -C openroad submodule update --init --recursive --depth 1
+          git -C openroad submodule status
+      - name: Build with bazelisk
+        working-directory: openroad
+        run: |
+          bazelisk version
+          start=$(date +%s)
+          bazelisk build //:openroad 2>&1 | tee ../bazel.log
+          echo "build seconds: $(( $(date +%s) - start ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^INFO: [0-9,]+ processes' ../bazel.log | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Run it
+        working-directory: openroad
+        run: |
+          bin=$(bazelisk cquery --output=files //:openroad 2>/dev/null | head -n 1)
+          ls -l "$bin"
+          file -L "$bin"
+          ldd "$bin" || true
+          "$bin" -version
+          echo 'puts "sta [sta::version]"; exit' > /tmp/v.tcl
+          "$bin" -no_init -exit /tmp/v.tcl

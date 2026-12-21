@@ -114,6 +114,11 @@ let
           '';
         });
 
+    # Physical design (P2), not yet in the suite.
+    klayout = pin tools.klayout null pkgs.klayout;
+    magic = pin tools.magic "configureFlags" pkgs.magic-vlsi;
+    netgen = pin tools.netgen "configureFlags" pkgs.netgen-vlsi;
+
     eqy = pin tools.eqy "makeFlags" (
       callPackage ./eqy.nix {
         inherit (self) yosys sby;

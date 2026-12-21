@@ -156,6 +156,63 @@ patches = []
 check = false
 flags = []
 
+# Physical design tools (phase P2). Built by the flake as `<variant>-<tool>` and
+# `<variant>-physical`; not yet part of the suite, the tarball or the image.
+
+[tools.klayout]
+repo = "https://github.com/KLayout/klayout"
+branch = "master"
+fetch = "github"
+rev = "9fe280328619d09323152edb1ce27fd35883e320"
+narHash = "sha256-T8Oj3QhJns3s49MhLyAUxNthwYTDADBRnaAaER3cwvA="
+date = "2026-12-13"
+describe = "v0.30.14-26-g9fe280328"
+licence = "GPL-3.0-or-later"
+recipe = "nixpkgs klayout, source overridden"
+patches = []
+check = false
+flags = []
+
+[tools.magic]
+repo = "https://github.com/RTimothyEdwards/magic"
+branch = "master"
+fetch = "github"
+rev = "053bb638b299ae7f7c254b6696940c1704573349"
+narHash = "sha256-NcKdYXAdk+UAAYeycsLtf1d/rzeKIAqWB+BGarlE3dU="
+date = "2026-12-20"
+describe = "8.3.718"
+licence = "HPND-style University of California notice"
+recipe = "nixpkgs magic-vlsi, source overridden"
+patches = []
+check = false
+flags = []
+
+[tools.netgen]
+repo = "https://github.com/RTimothyEdwards/netgen"
+branch = "master"
+fetch = "github"
+rev = "91972c787d8a581f8d1b3a2f193319de21b3b14b"
+narHash = "sha256-kXhtp5DvpsaCNP1Tt155sJQacwskfUTHqFqXP99zQuI="
+date = "2026-12-16"
+describe = "1.5.337"
+licence = "GPL-1.0 (text in Copying)"
+recipe = "nixpkgs netgen-vlsi, source overridden"
+patches = []
+check = false
+flags = []
+
+# OpenROAD (with OpenSTA as its submodule) builds only with Bazel since 1 November 2026; no Nix
+# recipe exists for that. CI builds the locked commit with bazelisk as an experiment (see
+# .github/workflows/openroad.yml); the flake does not read this table.
+
+[external.openroad]
+repo = "https://github.com/The-OpenROAD-Project/OpenROAD"
+branch = "master"
+rev = "0e29bece24760946fa3a09c9a09e91fb18e17f8a"
+build = "bazelisk build //:openroad"
+licence = "BSD-3-Clause (OpenSTA: GPL-3.0)"
+patches = []
+
 # Components that come in as git submodules of a tool above, at the commit that tool pins.
 # Informational: the build uses whatever the parent's submodule points to. update-lock.py
 # refreshes these from the parent's tree.

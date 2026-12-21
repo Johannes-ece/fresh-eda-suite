@@ -118,12 +118,28 @@ def main() -> int:
 
     text = args.lock.read_text()
     lock = tomllib.loads(text)
-    tools = args.tool or list(lock["tools"])
-    unknown = [name for name in tools if name not in lock["tools"]]
+    external = lock.get("external", {})
+    tools = (
+        [name for name in args.tool if name in lock["tools"]] if args.tool else list(lock["tools"])
+    )
+    unknown = [name for name in args.tool if name not in lock["tools"] and name not in external]
     if unknown:
         parser.error(f"unknown tool(s): {', '.join(unknown)}")
 
     behind = 0
+    # External tools (built outside the flake) only carry a commit.
+    for name, entry in lock.get("external", {}).items():
+        if args.tool and name not in args.tool:
+            continue
+        head = remote_head(entry["repo"], entry["branch"])
+        if head == entry["rev"]:
+            print(f"{name} current")
+            continue
+        behind += 1
+        print(f"{name} {entry['rev'][:12]} -> {head[:12]}")
+        if not args.check:
+            text = set_field(text, f"external.{name}", "rev", head)
+
     with tempfile.TemporaryDirectory(prefix="fes-lock-") as tmp:
         for name in tools:
             entry = lock["tools"][name]
