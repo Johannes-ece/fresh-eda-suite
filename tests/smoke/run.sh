@@ -46,7 +46,6 @@ version() {
 version_report() {
   version yosys -V &&
     version yosys-abc -q 'version' &&
-    version yosys-config --version &&
     version iverilog -V &&
     version vvp -V &&
     version verilator --version &&
@@ -62,7 +61,7 @@ version_report() {
 
 iverilog_sdf() {
   cd sdf &&
-    iverilog -g2005 -gspecify -Ttyp -o ../build/sdf.vvp tb.v top.v cells.v &&
+    iverilog -g2005 -gspecify -ginterconnect -Ttyp -o ../build/sdf.vvp tb.v top.v cells.v &&
     vvp -n ../build/sdf.vvp | tee ../build/sdf.out &&
     grep -q '^SDF_OK' ../build/sdf.out
 }

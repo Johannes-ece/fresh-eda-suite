@@ -57,7 +57,17 @@ let
           };
         });
 
-    iverilog = pin tools.iverilog "configureFlags" pkgs.iverilog;
+    # The tarball has no .git, so give `iverilog -V` the locked describe string (and, in the
+    # patched variant, the number of patches) through release_tag.h.
+    iverilog = (pin tools.iverilog "configureFlags" pkgs.iverilog).overrideAttrs (old: {
+      postPatch = (old.postPatch or "") + ''
+        echo '#define VERSION_TAG "${tools.iverilog.describe}${
+          lib.optionalString (
+            patched && tools.iverilog.patches != [ ]
+          ) "+fes.${toString (builtins.length tools.iverilog.patches)}"
+        }"' > release_tag.h
+      '';
+    });
 
     verilator = (pin tools.verilator "configureFlags" pkgs.verilator).overrideAttrs (_: {
       # The nixpkgs list names files of one release; patch whatever the locked tree has.
@@ -108,6 +118,11 @@ let
         }
       )).overrideAttrs
         (old: {
+          # Upstream's Makefile writes the version at install time; the nixpkgs recipe copies.
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace sbysrc/sby.py --replace-fail "##yosys-release-version##" \
+              "release_version = 'SBY ${tools.sby.describe}'"
+          '';
           nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
           postFixup = (old.postFixup or "") + ''
             wrapProgram $out/bin/sby --prefix PATH : ${self.solverPath}
