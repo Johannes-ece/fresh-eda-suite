@@ -151,14 +151,20 @@ build_klayout() {
     -prefix "$prefix/lib" -option "-j$jobs" -libpng -libcurl -libexpat -nolibgit2 \
     -without-qtbinding -without-qt-multimedia
   mkdir -p "$prefix/bin" "$prefix/share"
-  # The interpreters' own libraries, so DRC (Ruby) and Python scripts work on any host.
-  cp -r /usr/share/ruby "$prefix/share/ruby"
-  cp -r /usr/lib64/ruby "$prefix/lib/ruby"
+  # The interpreters' own libraries, so DRC (Ruby) and Python scripts work on any host: every
+  # directory of Ruby's load path (rubygems included) goes to lib/rubylib/<n>, and RUBYLIB
+  # lists them in the same order.
   cp -r /usr/lib64/python3.12 "$prefix/lib/python3.12"
-  local rubyver
-  rubyver=$(ruby -e 'print RbConfig::CONFIG["ruby_version"]')
-  fes_wrapper "$prefix" klayout lib/klayout \
-    "RUBYLIB=\"\$root/share/ruby:\$root/lib/ruby:\$root/lib/ruby/$rubyver/x86_64-linux\"" \
+  local dir index=0 rubylib=""
+  while read -r dir; do
+    [ -d "$dir" ] || continue
+    mkdir -p "$prefix/lib/rubylib"
+    cp -r "$dir" "$prefix/lib/rubylib/$index"
+    rubylib="$rubylib${rubylib:+:}\$root/lib/rubylib/$index"
+    echo "ruby load path: $dir -> lib/rubylib/$index"
+    index=$((index + 1))
+  done < <(ruby -e 'puts $LOAD_PATH')
+  fes_wrapper "$prefix" klayout lib/klayout "RUBYLIB=\"$rubylib\"" \
     'PYTHONHOME="$root"' 'QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"'
   mkdir -p "$prefix/lib/qt5/plugins"
   cp -r /usr/lib64/qt5/plugins/platforms "$prefix/lib/qt5/plugins/"
