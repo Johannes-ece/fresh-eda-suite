@@ -1,0 +1,182 @@
+# fresh-eda-suite lock file.
+#
+# One table per tool: the upstream repository, the branch we track, the exact commit, the NAR
+# hash of its source tree, our patch queue and the build flags. flake.nix reads this file; nothing
+# else pins a tool. scripts/update-lock.py moves `rev`, `narHash`, `date` and `describe` to the
+# current upstream head. Everything else is edited by hand.
+#
+# fetch     "github" (release tarball of the commit) or "git" (clone with submodules)
+# patches   files under patches/<tool>/, applied in order in the `patched` variant only
+# check     run the tool's own test suite during the build (off in P1, see docs/inventory.md)
+# flags     extra configure, CMake or Meson flags, appended to the recipe's own
+
+schema = 1
+
+[tools.yosys]
+repo = "https://github.com/YosysHQ/yosys"
+branch = "main"
+fetch = "git"
+rev = "943f06f6aa3d4a220f54ade6cac9b5d03a7cb3a1"
+narHash = "sha256-y2xeE1qVEVhCTXziLt+tMD2y3tCJG26J3c3lq/9fntA="
+date = "2026-12-21"
+describe = "v0.72-45-g943f06f6a"
+licence = "ISC"
+recipe = "upstream nix/pkgs/yosys.nix"
+patches = []
+check = false
+flags = []
+
+[tools.iverilog]
+repo = "https://github.com/steveicarus/iverilog"
+branch = "master"
+fetch = "github"
+rev = "eb2f75a2a2dc3ef110a323b0e32b08f162b05eae"
+narHash = "sha256-M2p7O47pbFR4C3Ytzn2Hi2PJpcSOsFB8rxXXxlgCzOE="
+date = "2026-12-20"
+describe = "v13_0-1709-geb2f75a2a"
+licence = "GPL-2.0-or-later"
+recipe = "nixpkgs iverilog, source overridden"
+patches = [
+  "0001-sdf-index-scope-children-by-name-during-annotation.patch",
+  "0002-vvp-avoid-heap-allocations-in-module-path-and-INTERC.patch",
+]
+patch_source = "https://github.com/Johannes-ece/iverilog/tree/claude/gifted-allen-02kwkh"
+check = false
+flags = []
+
+[tools.verilator]
+repo = "https://github.com/verilator/verilator"
+branch = "master"
+fetch = "github"
+rev = "25f59c6150395440c7ce689f444194ff6d10e6e4"
+narHash = "sha256-f8sP2HtCh6TefCCCkNcyZqi6233bwi3+NK5VObifnZg="
+date = "2026-12-21"
+describe = "v5.054-674-g25f59c615"
+licence = "LGPL-3.0-only OR Artistic-2.0"
+recipe = "nixpkgs verilator, source overridden"
+patches = []
+check = false
+flags = []
+
+[tools.sv2v]
+repo = "https://github.com/zachjs/sv2v"
+branch = "master"
+fetch = "github"
+rev = "493a88f930802da68f592c192ec86991eaf95c49"
+narHash = "sha256-emqu56lC2W4s0eoxEn3pi2b4mrCsjW9AF/gG9DX4ZOs="
+date = "2026-08-18"
+describe = "v0.0.13-13-g493a88f9"
+licence = "BSD-3-Clause"
+recipe = "nixpkgs haskellPackages.sv2v, source overridden"
+patches = []
+check = false
+flags = []
+
+[tools.sby]
+repo = "https://github.com/YosysHQ/sby"
+branch = "main"
+fetch = "github"
+rev = "b21f778333efc1e7c33fe22b56d43f87e4f759d4"
+narHash = "sha256-2WXSL6INLeDLmzwtX729Jb206PptYjjfGDNlidjVLto="
+date = "2026-11-16"
+describe = "v0.72"
+licence = "ISC"
+recipe = "nixpkgs sby, source and tools overridden"
+patches = []
+check = false
+flags = []
+
+[tools.eqy]
+repo = "https://github.com/YosysHQ/eqy"
+branch = "main"
+fetch = "github"
+rev = "d35005d5a794d800484782baf840f8ccee88a649"
+narHash = "sha256-jHAPKhgfKdnAgJ4+3YBpUhVBVGpcP9ngn3bcqQ2IfCQ="
+date = "2026-11-20"
+describe = "v0.72"
+licence = "ISC"
+recipe = "own nix/tools/eqy.nix (not in nixpkgs)"
+patches = []
+check = false
+flags = []
+
+[tools.bitwuzla]
+repo = "https://github.com/bitwuzla/bitwuzla"
+branch = "main"
+fetch = "github"
+rev = "6a42ec66190b5482a0361a4ef072a84e066f1e5b"
+narHash = "sha256-EKSjMdD+FGzx7B2dHOXMvubM/wTm3Ae8Gu0rfKyy6ag="
+date = "2026-12-18"
+describe = "0.11.1-7-g6a42ec66"
+licence = "MIT"
+recipe = "nixpkgs bitwuzla, source overridden"
+patches = []
+check = false
+flags = []
+
+[tools.boolector]
+repo = "https://github.com/Boolector/boolector"
+branch = "master"
+fetch = "github"
+rev = "43dae91c1070e5e2633e036ebd75ffb13fe261e1"
+narHash = "sha256-YWJZPNUS+ZJb3DQF39lKybfd/J0Jhj1zviVnzcb3q+w="
+date = "2024-08-23"
+describe = "3.2.4-1-g43dae91c"
+licence = "MIT"
+recipe = "own nix/tools/boolector.nix (removed from nixpkgs; upstream archived)"
+patches = []
+check = false
+flags = []
+
+[tools.yices]
+repo = "https://github.com/SRI-CSL/yices2"
+branch = "master"
+fetch = "github"
+rev = "1141324edba93d8e9b1011409156e0ee6a2b44dc"
+narHash = "sha256-gl6V9/vh8ucKMQLhwLzywYy8qUAXtL+NbPCEH9UX29I="
+date = "2026-12-21"
+describe = "yices-2.8.0-60-g1141324e"
+licence = "BSD-3-Clause"
+recipe = "nixpkgs yices, source overridden"
+patches = []
+check = false
+flags = []
+
+[tools.z3]
+repo = "https://github.com/Z3Prover/z3"
+branch = "master"
+fetch = "github"
+rev = "b79f20fc61d045371c3130208c5599d36b771be7"
+narHash = "sha256-DJfG72AmHEr58+oLWteygZ+X/50q5ewc0DRjO4LIhxo="
+date = "2026-12-19"
+describe = "z3-5.5.0-110-gb79f20fc6"
+licence = "MIT"
+recipe = "nixpkgs z3, source overridden"
+patches = []
+check = false
+flags = []
+
+# Components that come in as git submodules of a tool above, at the commit that tool pins.
+# Informational: the build uses whatever the parent's submodule points to. update-lock.py
+# refreshes these from the parent's tree.
+
+[components.abc]
+parent = "yosys"
+path = "abc"
+repo = "https://github.com/YosysHQ/abc"
+rev = "87a6f1a1462d9aea58216913bf98e21c67b91949"
+licence = "MIT-like (Berkeley copyright notice)"
+
+[components.sv-elab]
+parent = "yosys"
+path = "frontends/slang/lib"
+repo = "https://github.com/povik/sv-elab"
+rev = "14669eadab045dd8044d36173311475edf9f67d7"
+licence = "ISC"
+
+[components.slang]
+parent = "yosys"
+path = "libs/slang"
+repo = "https://github.com/MikePopoloski/slang"
+rev = "42710c788ce76cd08ce2080773e0b8286c428a05"
+licence = "MIT"

@@ -1,0 +1,35 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DESIGN "top")
+  (VENDOR "fresh-eda-suite smoke test")
+  (DIVIDER .)
+  (TIMESCALE 1ns)
+  (CELL
+    (CELLTYPE "top")
+    (INSTANCE)
+    (DELAY
+      (ABSOLUTE
+        (INTERCONNECT u1.Y u2.A (0.5:0.5:0.5) (0.5:0.5:0.5))
+      )
+    )
+  )
+  (CELL
+    (CELLTYPE "INV")
+    (INSTANCE u1)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (2.0:2.0:2.0) (2.0:2.0:2.0))
+      )
+    )
+  )
+  (CELL
+    (CELLTYPE "AND2")
+    (INSTANCE u2)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (3.0:3.0:3.0) (3.0:3.0:3.0))
+        (IOPATH B Y (3.0:3.0:3.0) (3.0:3.0:3.0))
+      )
+    )
+  )
+)

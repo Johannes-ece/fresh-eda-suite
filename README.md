@@ -1,0 +1,124 @@
+# fresh-eda-suite
+
+The open-source chip design tools at their **latest upstream commits**, built together from one
+lock file, with a small queue of fixes on top, and tested together on every change.
+
+It is a new project, not a fork of YosysHQ's OSS CAD Suite: everything is built from source
+with Nix, every tool is pinned to an exact upstream commit in [`suite.lock`](suite.lock), and
+every fix we carry is a patch file that points to its upstream pull request.
+
+## What is in it
+
+| Area | Tools |
+|---|---|
+| Synthesis | Yosys (with its built-in SystemVerilog front end sv-elab, formerly yosys-slang), ABC |
+| Simulation | Icarus Verilog, Verilator |
+| Formal | SymbiYosys, EQY, Bitwuzla, Boolector, Yices 2, Z3 |
+| SystemVerilog conversion | sv2v |
+
+Physical design (OpenROAD with OpenSTA, KLayout, Magic, Netgen) and LibreLane follow. Versions,
+upstreams and licences: [`docs/inventory.md`](docs/inventory.md).
+
+## Variants and channels
+
+Every build comes in two variants, side by side:
+
+- **`baseline`**: each tool at its locked upstream commit, no patches. The reference.
+- **`patched`**: the same commits plus our patch queue (`patches/<tool>/`). What projects use.
+
+A tool without patches is the same build in both variants. The difference between the two is
+exactly the patch queue, and CI builds and tests both on every push.
+
+Two release channels are planned (release automation is phase P5):
+
+- **edge**: nightly; every tool moved to its upstream head, plus the patches. Early warning.
+- **stable**: monthly; an edge build that passed the integration tests. What projects pin.
+
+Until then, the build of `main` is the edge channel.
+
+## Using it
+
+### With Nix
+
+```sh
+nix build github:Johannes-ece/fresh-eda-suite#suite            # patched variant, all tools
+nix build github:Johannes-ece/fresh-eda-suite#baseline-suite   # pure upstream
+nix shell github:Johannes-ece/fresh-eda-suite#yosys            # one tool
+```
+
+Packages: `<variant>-<tool>`, `<variant>-suite`, `<variant>-tarball`, `<variant>-image`; the
+plain names (`yosys`, `suite`, `tarball`, `image`) are the patched variant.
+
+### The tarball
+
+For machines without Nix or containers. Each CI run uploads one tarball per variant as a
+workflow artifact (`fresh-eda-suite-<variant>-x86_64-linux`); releases will carry them later.
+
+```sh
+tar -I zstd -xf fresh-eda-suite-patched-x86_64-linux.tar.zst
+export PATH="$PWD/fresh-eda-suite/bin:$PATH"
+yosys -V
+```
+
+The tarball holds the tools' Nix store closure under `nix/store` and one launcher per program in
+`bin/`. The launcher runs the program in a private mount namespace (bubblewrap) that shows the
+bundled store at `/nix`; on hosts without unprivileged user namespaces it falls back to proot,
+and where the store path already exists (a Nix machine) it runs the program directly. Set
+`FES_RUNNER=direct|bwrap|proot` to choose and `FES_DEBUG=1` to see the choice. Verilator needs a
+host C++ compiler and `make` to build models, as with any Verilator install.
+
+### The OCI image
+
+```sh
+nix build github:Johannes-ece/fresh-eda-suite#image   # a script that streams the image
+./result | docker load                                  # or: | podman load
+docker run --rm -it -v "$PWD:/work" fresh-eda-suite:patched
+```
+
+The image adds bash, coreutils, make and a C++ compiler to the suite. Apptainer can build a
+SIF from the loaded image (`apptainer build fes.sif docker-daemon://fresh-eda-suite:patched`).
+
+## The lock file
+
+[`suite.lock`](suite.lock) (TOML) lists per tool: the upstream repository, the tracked branch,
+the commit, the NAR hash of the source tree, the patch list, whether the tool's own tests run,
+and extra build flags. The flake reads it; nothing else pins a tool. To move tools to the
+current upstream heads:
+
+```sh
+scripts/update_lock.py              # all tools
+scripts/update_lock.py --tool yosys # one tool
+scripts/update_lock.py --check      # only report which tools are behind
+```
+
+The Nix base (compilers, libraries, the recipes we start from) is the `nixpkgs` input in
+`flake.lock`.
+
+## Patch policy
+
+- A patch exists only for a fix that is **submitted upstream**: each file in `patches/<tool>/`
+  carries an `Upstream-PR:` header with the pull request URL, and `suite.lock` names the branch
+  it was taken from.
+- Patches apply to the **latest upstream head only**. We never backport to old releases.
+- A patch is **dropped as soon as upstream merges it**; the next lock update then picks up the
+  upstream commit instead.
+- A patch that stops applying to a new head is rebased on the upstream PR branch first, then
+  refreshed here.
+
+Current queue: [`patches/iverilog`](patches/iverilog), two commits of
+[steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131) (faster SDF
+annotation: indexed scope lookup and fewer allocations in path and INTERCONNECT events).
+
+## Tests
+
+[`tests/smoke/run.sh`](tests/smoke/run.sh) prints every program's version and runs one tiny job
+per tool: an Icarus simulation of a two-gate netlist with an SDF file (IOPATH and INTERCONNECT
+delays), a Verilator lint, a Yosys synthesis with both front ends, an sv2v conversion, a
+SymbiYosys proof with each solver and an EQY equivalence check. CI runs it against the Nix
+build, inside the Nix sandbox, from the tarball in a container without Nix, and in the image.
+Cross-tool flows on open designs follow in phase P3.
+
+## Licence
+
+The files of this repository are under the [MIT licence](LICENSE). Each tool keeps its own
+licence; only tools under free licences are included (see the inventory).

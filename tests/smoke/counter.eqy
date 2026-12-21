@@ -1,0 +1,14 @@
+# fresh-eda-suite smoke test: the counter RTL against the netlist Yosys made from it.
+# run.sh writes build/counter_syn.v before it starts eqy in build/.
+[gold]
+read_verilog -sv ../counter.sv
+prep -top counter
+
+[gate]
+read_verilog counter_syn.v
+prep -top counter
+
+[strategy sby]
+use sby
+depth 4
+engine smtbmc yices

@@ -1,0 +1,26 @@
+# fresh-eda-suite smoke test: prove counter_check once with each solver of the suite.
+[tasks]
+yices
+z3
+bitwuzla
+boolector
+abc_pdr
+
+[options]
+mode prove
+depth 4
+
+[engines]
+yices: smtbmc yices
+z3: smtbmc z3
+bitwuzla: smtbmc bitwuzla
+boolector: smtbmc boolector
+abc_pdr: abc pdr
+
+[script]
+read -formal counter.sv counter_check.sv
+prep -top counter_check
+
+[files]
+counter.sv
+counter_check.sv
