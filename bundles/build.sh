@@ -88,6 +88,8 @@ build_verilator() {
   dnf_install perl perl-Getopt-Long flex bison help2man autoconf
   cd "$src"
   autoconf
+  # A shallow clone has no tags; the version comes from the lock (FES_DESCRIBE).
+  export VERILATOR_SRC_VERSION="${FES_DESCRIBE:-unknown}"
   ./configure --prefix="$prefix"
   make -j"$jobs"
   make install
@@ -100,7 +102,8 @@ build_yosys() {
   cd "$src"
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
     -DYOSYS_USE_BUNDLED_LIBS=ON -DYOSYS_ENABLE_UNIT_TESTS=OFF \
-    -DYOSYS_SKIP_ABC_SUBMODULE_CHECK=ON -DPython3_EXECUTABLE="$python"
+    -DYOSYS_SKIP_ABC_SUBMODULE_CHECK=ON -DPython3_EXECUTABLE="$python" \
+    -DYOSYS_CHECKOUT_INFO="${FES_DESCRIBE:-unknown}"
   cmake --build build -j"$jobs"
   cmake --install build
   # Python tools get a portable interpreter line.
@@ -161,6 +164,8 @@ build_klayout() {
   cp -r /usr/lib64/qt5/plugins/platforms "$prefix/lib/qt5/plugins/"
   echo '[Paths]
 Plugins = qt5/plugins' >"$prefix/lib/qt.conf"
+  # The UI plugins link against the database plugins.
+  export FES_RPATH_EXTRA="lib/db_plugins"
 }
 
 rm -rf "$prefix"

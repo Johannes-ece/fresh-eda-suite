@@ -80,6 +80,7 @@ def main() -> int:
     if args.github_output:
         with args.github_output.open("a") as out:
             out.write(f"name={name}\nversion={version}\nrev={entry['rev']}\n")
+            out.write(f"describe={describe}\n")
             out.write(f"pgo={'1' if pgo else '0'}\npatches={len(patches)}\n")
     return 0
 

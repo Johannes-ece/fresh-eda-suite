@@ -21,7 +21,7 @@ python3 "$here/gen_gls.py" --out "$work/gls" --flops "${FES_BENCH_FLOPS:-3000}" 
 labels=()
 for spec in "$@"; do
   label=${spec%%=*}
-  bindir=${spec#*=}
+  bindir=$(cd -- "${spec#*=}" && pwd -P)
   labels+=("$label")
   mkdir -p "$work/$label"
   (

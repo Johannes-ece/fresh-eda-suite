@@ -53,10 +53,18 @@ fes_bundle_libs() {
       return 1
     fi
   done
+  # FES_RPATH_EXTRA: more bundle directories (relative to ROOT) to search, e.g. plugin libraries
+  # that other plugins link against.
+  local extra dir rpath
   while IFS= read -r -d '' file; do
     fes_is_elf "$file" || continue
     rel=$(realpath --relative-to="$(dirname "$file")" "$root/lib")
-    patchelf --set-rpath "\$ORIGIN/$rel" "$file" 2>/dev/null || true
+    rpath="\$ORIGIN/$rel"
+    for extra in ${FES_RPATH_EXTRA:-}; do
+      dir=$(realpath --relative-to="$(dirname "$file")" "$root/$extra")
+      rpath="$rpath:\$ORIGIN/$dir"
+    done
+    patchelf --set-rpath "$rpath" "$file" 2>/dev/null || true
   done < <(find "$root" -type f -print0)
   # Anything still unresolved is a bundling error.
   local missing=0
