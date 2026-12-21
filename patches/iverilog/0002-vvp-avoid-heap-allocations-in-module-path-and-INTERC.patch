@@ -4,6 +4,7 @@ Date: Mon, 21 Dec 2026 15:43:53 +0000
 Subject: [PATCH 2/2] vvp: avoid heap allocations in module path and
  INTERCONNECT events
 Upstream-PR: https://github.com/steveicarus/iverilog/pull/2131
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/gifted-allen-02kwkh
 
 Every scalar module path or INTERCONNECT transition allocated two
 std::list nodes, one for the owner's pending list and one for the
@@ -22,7 +23,7 @@ Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
  1 file changed, 60 insertions(+), 21 deletions(-)
 
 diff --git a/vvp/delay.cc b/vvp/delay.cc
-index 31f4a23..144a406 100644
+index 31f4a230..144a4068 100644
 --- a/vvp/delay.cc
 +++ b/vvp/delay.cc
 @@ -513,12 +513,40 @@ void vvp_fun_delay::run_run_real_(const struct vvp_fun_delay::event_*cur)

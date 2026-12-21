@@ -3,6 +3,7 @@ From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 15:43:53 +0000
 Subject: [PATCH 1/2] sdf: index scope children by name during annotation
 Upstream-PR: https://github.com/steveicarus/iverilog/pull/2131
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/gifted-allen-02kwkh
 
 find_scope() scanned every child of a scope by name. It runs for each
 CELL instance and twice for each INTERCONNECT, so annotating a flat
@@ -21,7 +22,7 @@ Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
  1 file changed, 91 insertions(+), 11 deletions(-)
 
 diff --git a/vpi/sys_sdf.c b/vpi/sys_sdf.c
-index c60b53f..052d9c9 100644
+index c60b53fe..052d9c9d 100644
 --- a/vpi/sys_sdf.c
 +++ b/vpi/sys_sdf.c
 @@ -141,22 +141,101 @@ static char* next_component(char**cursor)

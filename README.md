@@ -96,18 +96,20 @@ The Nix base (compilers, libraries, the recipes we start from) is the `nixpkgs` 
 
 ## Patch policy
 
-- A patch exists only for a fix that is **submitted upstream**: each file in `patches/<tool>/`
-  carries an `Upstream-PR:` header with the pull request URL, and `suite.lock` names the branch
-  it was taken from.
+- Every patch is a commit on a **branch of our fork** of the tool. Its header names the branch
+  (`Patch-Branch:`), the commit and the upstream pull request if there is one (`Upstream-PR:`,
+  or `none`); [`patches/README.md`](patches/README.md) lists them.
 - Patches apply to the **latest upstream head only**. We never backport to old releases.
-- A patch is **dropped as soon as upstream merges it**; the next lock update then picks up the
-  upstream commit instead.
-- A patch that stops applying to a new head is rebased on the upstream PR branch first, then
+- A patch is **dropped as soon as upstream has the change**; the next lock update then picks
+  up the upstream commit instead.
+- A patch that stops applying to a new head is rebased on its fork branch first, then
   refreshed here.
 
-Current queue: [`patches/iverilog`](patches/iverilog), two commits of
-[steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131) (faster SDF
-annotation: indexed scope lookup and fewer allocations in path and INTERCONNECT events).
+Current queue: [`patches/iverilog`](patches/iverilog), five commits for faster SDF gate-level
+simulation: two of [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131)
+(indexed scope lookup during annotation, fewer allocations in path and INTERCONNECT events) and
+three of the fork branch `claude/sdf-speed-2` (simple module path conditions as one UDP,
+`$realtime` as an instruction, timing check terminals looked up once).
 
 ## Tests
 

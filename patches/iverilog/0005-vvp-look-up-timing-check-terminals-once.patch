@@ -1,0 +1,140 @@
+From c0db474daf58134452de25c3e3e134572cf7b78f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:55:00 +0000
+Subject: [PATCH 5/5] vvp: look up timing check terminals once
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
+
+The two-event, $recrem and $setuphold checks cast their reference and
+data handles to signals on every delivered value, only to compare the
+signals' nets. The handles do not change after compile, so look the
+signal objects up once and keep them. The nets are still read from the
+signals each time, as SDF annotation can move them.
+
+The gain is too small to measure reliably on a noisy machine (the
+casts were about 3% of samples in a gate-level profile). Output of a
+gate-level SDF replay is byte-identical with and without this change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
+---
+ vvp/tchk.cc | 21 +++++++++++++++------
+ vvp/tchk.h  | 21 +++++++++++++++++++++
+ 2 files changed, 36 insertions(+), 6 deletions(-)
+
+diff --git a/vvp/tchk.cc b/vvp/tchk.cc
+index 0034ddbf..f0279001 100644
+--- a/vvp/tchk.cc
++++ b/vvp/tchk.cc
+@@ -223,6 +223,12 @@ static bool tchk_event_matches(int selected_edge, vvp_bit4_t before,
+       return selected_edge == 0 || edge(before, after) == selected_edge;
+ }
+ 
++void tchk_signal_pair::lookup_(__vpiHandle*reference_handle, __vpiHandle*data_handle)
++{
++      reference = dynamic_cast<__vpiSignal*>(reference_handle);
++      data = dynamic_cast<__vpiSignal*>(data_handle);
++}
++
+ void vvp_fun_tchk_two_event::recv_vec4(vvp_net_ptr_t port,
+                                        const vvp_vector4_t& value,
+                                        vvp_context_t)
+@@ -232,8 +238,9 @@ void vvp_fun_tchk_two_event::recv_vec4(vvp_net_ptr_t port,
+       unsigned bit = index == 1 && data_bit_plus_one ? data_bit_plus_one - 1 : 0;
+       assert((index == 1 && data_bit_plus_one) ? bit < value.size() : value.size() == 1);
+       vvp_bit4_t next = value.value(bit);
+-      __vpiSignal* reference = dynamic_cast<__vpiSignal*>(vpi_tchk->reference_);
+-      __vpiSignal* data = dynamic_cast<__vpiSignal*>(vpi_tchk->data_);
++      signals_.lookup(vpi_tchk->reference_, vpi_tchk->data_);
++      __vpiSignal* reference = signals_.reference;
++      __vpiSignal* data = signals_.data;
+       assert(reference && (data || data_bit_plus_one));
+ 
+       // If both terminals name the same signal, one physical delivery supplies
+@@ -523,8 +530,9 @@ void vvp_fun_tchk_recrem::recv_vec4(vvp_net_ptr_t port,
+       if ((index == 0 && control_shift_) || (index == 1 && clock_shift_)) return;
+       if (index >= 2) index -= 2;
+       vvp_bit4_t next = value.value(0);
+-      __vpiSignal* reference = dynamic_cast<__vpiSignal*>(vpi_tchk->reference_);
+-      __vpiSignal* data = dynamic_cast<__vpiSignal*>(vpi_tchk->data_);
++      signals_.lookup(vpi_tchk->reference_, vpi_tchk->data_);
++      __vpiSignal* reference = signals_.reference;
++      __vpiSignal* data = signals_.data;
+       assert(reference && data);
+ 
+       // As in the standalone checks, aliases name one physical delivery.
+@@ -897,8 +905,9 @@ void vvp_fun_tchk_setuphold::recv_vec4(vvp_net_ptr_t port,
+           (index == 1 && data_transport->shift)) return;
+       if (index == 2) index = 1;
+       vvp_bit4_t next = value.value(0);
+-      __vpiSignal* reference = dynamic_cast<__vpiSignal*>(vpi_tchk->reference_);
+-      __vpiSignal* data = dynamic_cast<__vpiSignal*>(vpi_tchk->data_);
++      signals_.lookup(vpi_tchk->reference_, vpi_tchk->data_);
++      __vpiSignal* reference = signals_.reference;
++      __vpiSignal* data = signals_.data;
+       assert(reference && data);
+ 
+       // With zero transport an alias has one physical delivery for both
+diff --git a/vvp/tchk.h b/vvp/tchk.h
+index 3fca8938..152910f8 100644
+--- a/vvp/tchk.h
++++ b/vvp/tchk.h
+@@ -25,6 +25,8 @@
+ # include <vector>
+ 
+ class __vpiScope;
++class __vpiHandle;
++struct __vpiSignal;
+ class __vpiTchkWidth;
+ class __vpiTchkPeriod;
+ class __vpiTchkTwoEvent;
+@@ -94,6 +96,22 @@ class vvp_fun_tchk_period : public vvp_fun_tchk_pulse {
+ 
+ /* Standalone SETUP/HOLD and RECOVERY/REMOVAL share terminal/limit storage.
+  * Each kind selects its timestamp role and lower endpoint explicitly. */
++/*
++ * The reference and data terminals of a two-signal timing check. The
++ * handles do not change once the netlist is compiled, so the checks look
++ * up their signal objects once instead of on every delivered value.
++ */
++struct tchk_signal_pair {
++      __vpiSignal*reference = nullptr;
++      __vpiSignal*data = nullptr;
++      void lookup(__vpiHandle*reference_handle, __vpiHandle*data_handle)
++      {
++	    if (!reference) lookup_(reference_handle, data_handle);
++      }
++    private:
++      void lookup_(__vpiHandle*reference_handle, __vpiHandle*data_handle);
++};
++
+ class vvp_fun_tchk_two_event : public vvp_net_fun_t {
+     public:
+       vvp_fun_tchk_two_event(int kind, int reference_edge, int data_edge,
+@@ -114,6 +132,7 @@ class vvp_fun_tchk_two_event : public vvp_net_fun_t {
+       vvp_time64_t limit_;
+       vvp_time64_t timestamp_;
+       bool have_timestamp_;
++      tchk_signal_pair signals_;
+       void process_events(bool reference_event, bool data_event);
+       void violation(vvp_time64_t now, vvp_time64_t interval);
+       friend class __vpiTchkTwoEvent;
+@@ -153,6 +172,7 @@ class vvp_fun_tchk_recrem : public vvp_net_fun_t {
+       void approximate_signed();
+ 
+     private:
++      tchk_signal_pair signals_;
+       std::unique_ptr<vvp_recrem_group> startup_group_;
+       vvp_time64_t clock_shift_ = 0, control_shift_ = 0;
+       bool can_change_shifts(vvp_time64_t next_data_shift) const;
+@@ -238,6 +258,7 @@ class vvp_fun_tchk_setuphold : public vvp_net_fun_t {
+       void process_events(bool reference_event, bool data_event);
+       void violation(vvp_time64_t now, bool setup, vvp_time64_t interval,
+                      vvp_time64_t limit);
++      tchk_signal_pair signals_;
+       friend class __vpiTchkSetupHold;
+       bool approximate_qualified_hold();
+       friend class vvp_fun_tchk_delay;
+-- 
+2.43.0
+

@@ -39,8 +39,11 @@ recipe = "nixpkgs iverilog, source overridden"
 patches = [
   "0001-sdf-index-scope-children-by-name-during-annotation.patch",
   "0002-vvp-avoid-heap-allocations-in-module-path-and-INTERC.patch",
+  "0003-elab-implement-simple-module-path-conditions-as-one-.patch",
+  "0004-vvp-compile-realtime-without-arguments-to-an-instruc.patch",
+  "0005-vvp-look-up-timing-check-terminals-once.patch",
 ]
-patch_source = "https://github.com/Johannes-ece/iverilog/tree/claude/gifted-allen-02kwkh"
+patch_source = "https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2"
 check = false
 flags = []
 
