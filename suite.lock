@@ -46,6 +46,8 @@ patches = [
   "0007-vvp-look-up-combinational-UDP-outputs-in-a-table.patch",
 ]
 patch_source = "https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2"
+# Patched variant only: build with PGO and LTO (pgo/build_pgo.sh), trained on pgo/gen_gls.py.
+pgo = true
 check = false
 flags = []
 
@@ -216,7 +218,14 @@ branch = "master"
 rev = "0e29bece24760946fa3a09c9a09e91fb18e17f8a"
 build = "bazelisk build //:openroad"
 licence = "BSD-3-Clause (OpenSTA: GPL-3.0)"
-patches = []
+# Rebased by cherry-pick from Johannes-ece/OpenROAD claude/gallant-euler-wdi9m1; the commits of
+# that branch that conflict with this head are listed in patches/README.md, not applied.
+patches = ["0001-drt-reuse-the-spacing-lookup-per-prl-in-modMinSpacin.patch"]
+patch_source = "https://github.com/Johannes-ece/OpenROAD/tree/claude/gallant-euler-wdi9m1"
+# The OpenSTA submodule (openroad/sta) of this commit; patches/opensta is empty: both commits
+# of Johannes-ece/OpenSTA claude/gallant-euler-wdi9m1 conflict with it.
+sta_rev = "480a5f4e7f0c015f8930bbd5c3d1d7dada48d3ad"
+sta_patches = []
 
 # Components that come in as git submodules of a tool above, at the commit that tool pins.
 # Informational: the build uses whatever the parent's submodule points to. update-lock.py

@@ -82,6 +82,10 @@
               map (tool: lib.nameValuePair "${name}-${tool}" v.set.${tool}) (toolNames ++ physicalNames)
             )
             // {
+              # Both Icarus builds of a variant, for the benchmark; plain <variant>-iverilog is
+              # the one the variant ships.
+              "${name}-iverilog-nopgo" = v.set.iverilogPlain;
+              "${name}-iverilog-pgo" = v.set.iverilogPgo;
               "${name}-physical" = pkgs.buildEnv {
                 name = "fresh-eda-suite-${name}-physical";
                 paths = map (tool: v.set.${tool}) physicalNames;

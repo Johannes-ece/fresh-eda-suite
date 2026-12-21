@@ -1,0 +1,63 @@
+From 5e02abd1a8afc9d7600d3e78c4fd39fde8441fa8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 19:38:08 +0000
+Subject: [PATCH] drt: reuse the spacing lookup per prl in
+ modMinSpacingCostViaHelper
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/OpenROAD/tree/claude/gallant-euler-wdi9m1
+
+For every grid cell around a via the helper called
+frLayer::getMinSpacingValue(width1, width2, prl, use_min_spacing), a
+table search, although only prl changes between cells and neighboring
+cells usually share it. The function only reads the layer's
+constraints, so the last (prl, value) pair is reused when prl repeats.
+use_min_spacing was recomputed per cell with the same expression as
+above the loop and now uses that value.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG9F35syd1vpVE3CrKg
+Signed-off-by: Claude <noreply@anthropic.com>
+(cherry picked from commit 956fe7130eb4ae20cf6671d2a8fe8095116fcc7b)
+---
+ openroad/drt/src/dr/FlexDR_maze.cpp | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/openroad/drt/src/dr/FlexDR_maze.cpp b/openroad/drt/src/dr/FlexDR_maze.cpp
+index 21362c94c6..891c40909b 100644
+--- a/openroad/drt/src/dr/FlexDR_maze.cpp
++++ b/openroad/drt/src/dr/FlexDR_maze.cpp
+@@ -805,6 +805,12 @@ void FlexDRWorker::modMinSpacingCostViaHelper(const odb::Rect& box,
+   frCoord dx, dy;
+   frVia sVia;
+   frMIdx zIdx = isUpperVia ? z : z - 1;
++  frLayer* layer = getTech()->getLayer(lNum);
++  // getMinSpacingValue depends only on prl here; neighboring cells mostly
++  // share it, so the last lookup is reused.
++  frCoord last_prl = 0;
++  frCoord last_req_dist = 0;
++  bool has_last = false;
+   for (int i = mIdx1.x(); i <= mIdx2.x(); i++) {
+     for (int j = mIdx1.y(); j <= mIdx2.y(); j++) {
+       const frMIdx idx = gridGraph_.getIdx(i, j, zIdx);
+@@ -844,11 +850,13 @@ void FlexDRWorker::modMinSpacingCostViaHelper(const odb::Rect& box,
+           }
+         }
+       }
+-      bool use_min_spacing
+-          = isBlockage && router_cfg_->USEMINSPACING_OBS && !isFatVia;
+-      frCoord reqDist = getTech()->getLayer(lNum)->getMinSpacingValue(
+-          width1, width2, prl, use_min_spacing);
+-      reqDist = std::max(reqDist, minSpacing);
++      if (!has_last || prl != last_prl) {
++        last_req_dist = layer->getMinSpacingValue(
++            width1, width2, prl, use_min_spacing);
++        last_prl = prl;
++        has_last = true;
++      }
++      frCoord reqDist = std::max(last_req_dist, minSpacing);
+       if (distSquare < (frSquaredDistance) reqDist * reqDist) {
+         switch (type) {
+           case subRouteShape:
+-- 
+2.43.0
+

@@ -59,7 +59,7 @@ let
 
     # The tarball has no .git, so give `iverilog -V` the locked describe string (and, in the
     # patched variant, the number of patches) through release_tag.h.
-    iverilog = (pin tools.iverilog "configureFlags" pkgs.iverilog).overrideAttrs (old: {
+    iverilogPlain = (pin tools.iverilog "configureFlags" pkgs.iverilog).overrideAttrs (old: {
       postPatch = (old.postPatch or "") + ''
         echo '#define VERSION_TAG "${tools.iverilog.describe}${
           lib.optionalString (
@@ -68,6 +68,26 @@ let
         }"' > release_tag.h
       '';
     });
+
+    # Icarus with profile-guided and link-time optimisation (pgo/build_pgo.sh): an instrumented
+    # build, a training run on the synthetic SDF gate-level workload of pgo/, then the optimised
+    # build. The version tag ends in "+pgo".
+    iverilogPgo = self.iverilogPlain.overrideAttrs (old: {
+      nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ];
+      postPatch = (old.postPatch or "") + ''
+        sed -i 's/"$/+pgo"/' release_tag.h
+      '';
+      dontConfigure = true;
+      buildPhase = ''
+        runHook preBuild
+        JOBS=$NIX_BUILD_CORES bash ${../../pgo}/build_pgo.sh . $out
+        runHook postBuild
+      '';
+    });
+
+    # The patched variant takes the PGO build when suite.lock says `pgo = true`.
+    iverilog =
+      if patched && (tools.iverilog.pgo or false) then self.iverilogPgo else self.iverilogPlain;
 
     verilator = (pin tools.verilator "configureFlags" pkgs.verilator).overrideAttrs (_: {
       # The nixpkgs list names files of one release; patch whatever the locked tree has.

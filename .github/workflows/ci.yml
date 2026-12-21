@@ -63,6 +63,7 @@ jobs:
           - baseline-yices
           - baseline-iverilog
           - patched-iverilog
+          - patched-iverilog-nopgo
     steps:
       - uses: actions/checkout@v5
       - uses: DeterminateSystems/nix-installer-action@v23
@@ -77,6 +78,31 @@ jobs:
         run: |
           echo "### ${{ matrix.target }}: $(readlink result)" >> "$GITHUB_STEP_SUMMARY"
           ls result/bin | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The SDF gate-level speed of the three Icarus builds on one synthetic public workload.
+  gls-bench:
+    needs: tools
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/nix-installer-action@v23
+        with:
+          determinate: false
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          diagnostic-endpoint: ""
+      - name: Build the three Icarus builds
+        run: |
+          nix build -o iv-baseline .#baseline-iverilog
+          nix build -o iv-patched .#patched-iverilog-nopgo
+          nix build -o iv-patched-pgo .#patched-iverilog-pgo
+      - name: Benchmark
+        run: |
+          pgo/bench.sh "$RUNNER_TEMP/bench" baseline=iv-baseline/bin \
+            patched=iv-patched/bin patched-pgo=iv-patched-pgo/bin | tee bench.md
+          cat bench.md >> "$GITHUB_STEP_SUMMARY"
 
   # Stage 2: the formal front ends, which wrap Yosys and the solvers.
   frontends:
