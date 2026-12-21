@@ -1,7 +1,7 @@
 From 2e231c4b4ec2d793d7fc0f196d862bba05361f91 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 16:51:58 +0000
-Subject: [PATCH 4/5] vvp: compile $realtime without arguments to an
+Subject: [PATCH 4/7] vvp: compile $realtime without arguments to an
  instruction
 Upstream-PR: none
 Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2

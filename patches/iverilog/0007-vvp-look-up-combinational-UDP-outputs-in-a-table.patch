@@ -1,0 +1,111 @@
+From b9d782eb1abfaf5ce9d88ad38b08a33280234533 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:38:52 +0000
+Subject: [PATCH 7/7] vvp: look up combinational UDP outputs in a table
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
+
+A combinational UDP matched its inputs against every row of its table
+on each input change. For devices with up to six inputs, fill a table
+indexed by the state of each input (0, 1, x or no value yet) from that
+same row matching when the table is compiled, and look the output up
+instead. The result is the same by construction.
+
+Gate-level cell libraries use UDPs for muxes and similar cells, and
+module path conditions are implemented as UDPs. On a gate-level SDF
+replay this saves about 10% of the CPU time (three runs each); the
+output and log are byte-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
+---
+ vvp/udp.cc | 38 +++++++++++++++++++++++++++++++++++++-
+ vvp/udp.h  |  9 +++++++++
+ 2 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/vvp/udp.cc b/vvp/udp.cc
+index 43e7b385..193b7b22 100644
+--- a/vvp/udp.cc
++++ b/vvp/udp.cc
+@@ -190,7 +190,15 @@ vvp_bit4_t vvp_udp_comb_s::calculate_output(const udp_levels_table&cur,
+ 					    const udp_levels_table&,
+ 					    vvp_bit4_t)
+ {
+-      return test_levels(cur);
++      if (lookup_.empty()) return test_levels(cur);
++      unsigned idx = 0;
++      for (unsigned port = port_count() ;  port > 0 ;  port -= 1) {
++	    unsigned long mask = 1UL << (port-1);
++	    unsigned digit = (cur.mask0 & mask) ? 0 : (cur.mask1 & mask) ? 1
++			   : (cur.maskx & mask) ? 2 : 3;
++	    idx = (idx << 2) | digit;
++      }
++      return static_cast<vvp_bit4_t>(lookup_[idx]);
+ }
+ 
+ static void or_based_on_char(udp_levels_table&cur, char flag,
+@@ -292,6 +300,34 @@ void vvp_udp_comb_s::compile_table(char**tab)
+ 
+       assert(nrows0 == nlevels0_);
+       assert(nrows1 == nlevels1_);
++      build_lookup_();
++}
++
++/*
++ * A combinational UDP is evaluated on every change of any input, and
++ * matching the inputs against every row of its table is slow. With few
++ * inputs, look the result up instead. The lookup table is filled from
++ * test_levels() itself, for every state including inputs that have no
++ * value yet, so the result is the same.
++ */
++void vvp_udp_comb_s::build_lookup_()
++{
++      const unsigned ports = port_count();
++      if (ports > LOOKUP_MAX_PORTS) return;
++      lookup_.resize(1u << (2*ports));
++      for (unsigned idx = 0 ;  idx < lookup_.size() ;  idx += 1) {
++	    udp_levels_table cur = { 0, 0, 0 };
++	    for (unsigned port = 0 ;  port < ports ;  port += 1) {
++		  unsigned long mask = 1UL << port;
++		  switch ((idx >> (2*port)) & 3) {
++		      case 0: cur.mask0 |= mask; break;
++		      case 1: cur.mask1 |= mask; break;
++		      case 2: cur.maskx |= mask; break;
++		      default: break;
++		  }
++	    }
++	    lookup_[idx] = test_levels(cur);
++      }
+ }
+ 
+ vvp_udp_seq_s::vvp_udp_seq_s(const char*label, char*name__,
+diff --git a/vvp/udp.h b/vvp/udp.h
+index 3f842a4d..b3595c9f 100644
+--- a/vvp/udp.h
++++ b/vvp/udp.h
+@@ -25,6 +25,8 @@
+ # include  "vvp_net.h"
+ # include  "schedule.h"
+ 
++# include  <vector>
++
+ struct udp_levels_table;
+ 
+ struct vvp_udp_s {
+@@ -131,6 +133,13 @@ class vvp_udp_comb_s : public vvp_udp_s {
+       struct udp_levels_table*levels0_;
+       struct udp_levels_table*levels1_;
+       unsigned nlevels0_, nlevels1_;
++
++	// For devices with few inputs, the result of test_levels() for
++	// every input state, indexed in base 4 by input: 0, 1, x, or no
++	// value yet (no mask bit set). Empty when not used.
++      enum { LOOKUP_MAX_PORTS = 6 };
++      std::vector<unsigned char> lookup_;
++      void build_lookup_();
+ };
+ 
+ /*
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From c0db474daf58134452de25c3e3e134572cf7b78f Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 16:55:00 +0000
-Subject: [PATCH 5/5] vvp: look up timing check terminals once
+Subject: [PATCH 5/7] vvp: look up timing check terminals once
 Upstream-PR: none
 Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
 

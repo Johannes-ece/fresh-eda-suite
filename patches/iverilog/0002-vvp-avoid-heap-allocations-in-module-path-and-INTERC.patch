@@ -1,10 +1,10 @@
 From d571d54078b2a71874d825deb67138750df96460 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 15:43:53 +0000
-Subject: [PATCH 2/2] vvp: avoid heap allocations in module path and
+Subject: [PATCH 2/7] vvp: avoid heap allocations in module path and
  INTERCONNECT events
 Upstream-PR: https://github.com/steveicarus/iverilog/pull/2131
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/gifted-allen-02kwkh
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
 
 Every scalar module path or INTERCONNECT transition allocated two
 std::list nodes, one for the owner's pending list and one for the

@@ -1,0 +1,402 @@
+From 56f7990fd3d491c221b63c09f50d7e84694bcf96 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:31:52 +0000
+Subject: [PATCH 6/7] vvp: get a filter's signal value without dynamic_cast
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
+
+Reading a signal from a thread (%load/vec4, %load/real and others) and
+from VPI cast the net's filter to vvp_signal_value with dynamic_cast.
+The two classes are sibling bases, so this is a cross cast, the most
+expensive kind: in a gate-level profile it took about 540 instructions
+per call.
+
+Give vvp_net_fil_t a virtual as_signal_value() that the two filter
+classes that are also signal values override, and use it through
+vvp_signal_value_of() at all 30 places that did the cast. A filter
+that is not a signal value still gives a null pointer.
+
+On a gate-level SDF replay this saves about 12% of the CPU time
+(three runs each); the output and log are byte-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
+---
+ vvp/array.cc       |  6 +++---
+ vvp/delay.cc       |  2 +-
+ vvp/schedule.cc    |  2 +-
+ vvp/tchk.cc        |  2 +-
+ vvp/vpi_real.cc    |  2 +-
+ vvp/vpi_signal.cc  |  8 ++++----
+ vvp/vthread.cc     | 34 +++++++++++++++++-----------------
+ vvp/vvp_net.h      | 12 ++++++++++++
+ vvp/vvp_net_sig.cc |  2 +-
+ vvp/vvp_net_sig.h  |  2 ++
+ vvp/words.cc       |  2 +-
+ 11 files changed, 44 insertions(+), 30 deletions(-)
+
+diff --git a/vvp/array.cc b/vvp/array.cc
+index e3da1394..8f2518e6 100644
+--- a/vvp/array.cc
++++ b/vvp/array.cc
+@@ -735,7 +735,7 @@ vvp_vector4_t __vpiArray::get_word(unsigned address)
+ 	    assert(word);
+ 	    struct __vpiSignal*vsig = dynamic_cast<__vpiSignal*>(word);
+ 	    assert(vsig);
+-	    vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (vsig->node->fil);
++	    vvp_signal_value*sig = vvp_signal_value_of(vsig->node->fil);
+ 	    assert(sig);
+ 	    return vvp_vector4_t(sig->value_size(), BIT4_X);
+       }
+@@ -743,7 +743,7 @@ vvp_vector4_t __vpiArray::get_word(unsigned address)
+       vpiHandle word = nets[address];
+       struct __vpiSignal*vsig = dynamic_cast<__vpiSignal*>(word);
+       assert(vsig);
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (vsig->node->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(vsig->node->fil);
+       assert(sig);
+ 
+       vvp_vector4_t val;
+@@ -773,7 +773,7 @@ double __vpiArray::get_word_r(unsigned address)
+       vpiHandle word = nets[address];
+       struct __vpiRealVar*vsig = dynamic_cast<__vpiRealVar*>(word);
+       assert(vsig);
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (vsig->net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(vsig->net->fil);
+       assert(sig);
+ 
+       double val = sig->real_value();
+diff --git a/vvp/delay.cc b/vvp/delay.cc
+index 144a4068..18bf911b 100644
+--- a/vvp/delay.cc
++++ b/vvp/delay.cc
+@@ -2132,7 +2132,7 @@ static bool intermodpath_receiver_path(vvp_net_t*driver, unsigned base,
+             if (!bus) {
+                   // Seed from the current drive. Do not replay a transition
+                   // or use a forced receiver value when inserting the delay.
+-                  const auto*drive = dynamic_cast<vvp_signal_value*>(driver->fil);
++                  const auto*drive = vvp_signal_value_of(driver->fil);
+                   if (!drive) {
+                         const auto*wire = dynamic_cast<vvp_wire_base*>(dst->fil);
+                         if (wire) {
+diff --git a/vvp/schedule.cc b/vvp/schedule.cc
+index 992f578b..91c53384 100644
+--- a/vvp/schedule.cc
++++ b/vvp/schedule.cc
+@@ -413,7 +413,7 @@ void force_vector4_event_s::run_run(void)
+ 	// vvp_net_t::force_vec4 propagates all the bits of the
+ 	// forced vector value, regardless of the mask. This
+ 	// ensures the unforced bits retain their current value.
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*>(net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(net->fil);
+       assert(sig);
+       sig->vec4_value(tmp);
+ 
+diff --git a/vvp/tchk.cc b/vvp/tchk.cc
+index f0279001..4aa4ec55 100644
+--- a/vvp/tchk.cc
++++ b/vvp/tchk.cc
+@@ -101,7 +101,7 @@ static void notify_timing_violation(vpiHandle check, vpiHandle notifier_handle)
+             __vpiSignal* notifier = dynamic_cast<__vpiSignal*>(notifier_handle);
+             assert(notifier);
+             vvp_signal_value* signal =
+-                  dynamic_cast<vvp_signal_value*>(notifier->node->fil);
++                  vvp_signal_value_of(notifier->node->fil);
+             assert(signal);
+             vvp_vector4_t old;
+             signal->vec4_value(old);
+diff --git a/vvp/vpi_real.cc b/vvp/vpi_real.cc
+index ced8c7f3..6d669500 100644
+--- a/vvp/vpi_real.cc
++++ b/vvp/vpi_real.cc
+@@ -120,7 +120,7 @@ static void real_var_get_value(vpiHandle ref, s_vpi_value*vp)
+       assert(rfp);
+ 
+       vvp_signal_value*fil
+-	    = dynamic_cast<vvp_signal_value*>(rfp->net->fil);
++	    = vvp_signal_value_of(rfp->net->fil);
+ 
+       fil->get_signal_value(vp);
+ }
+diff --git a/vvp/vpi_signal.cc b/vvp/vpi_signal.cc
+index 9e1989ef..c8f7718b 100644
+--- a/vvp/vpi_signal.cc
++++ b/vvp/vpi_signal.cc
+@@ -754,7 +754,7 @@ void __vpiSignal::get_bit_value(const struct __vpiBit*bit, p_vpi_value vp)
+ {
+       unsigned index = bit->get_norm_index();
+ 
+-      vvp_signal_value*vsig = dynamic_cast<vvp_signal_value*>(node->fil);
++      vvp_signal_value*vsig = vvp_signal_value_of(node->fil);
+       assert(vsig);
+ 
+       if (vp->format == vpiObjTypeVal) {
+@@ -872,7 +872,7 @@ static void signal_get_value(vpiHandle ref, s_vpi_value*vp)
+ 
+       unsigned wid = rfp->width();
+ 
+-      vvp_signal_value*vsig = dynamic_cast<vvp_signal_value*>(rfp->node->fil);
++      vvp_signal_value*vsig = vvp_signal_value_of(rfp->node->fil);
+       assert(vsig);
+ 
+       switch (vp->format) {
+@@ -1432,7 +1432,7 @@ static void PV_get_value(vpiHandle ref, p_vpi_value vp)
+       struct __vpiPV*rfp = dynamic_cast<__vpiPV*>(ref);
+       assert(rfp);
+ 
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*>(rfp->net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(rfp->net->fil);
+       assert(sig);
+ 
+       switch (vp->format) {
+@@ -1489,7 +1489,7 @@ static vpiHandle PV_put_value(vpiHandle ref, p_vpi_value vp, int flags)
+ {
+       struct __vpiPV*rfp = dynamic_cast<__vpiPV*>(ref);
+       assert(rfp);
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*>(rfp->net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(rfp->net->fil);
+       assert(sig);
+ 
+       unsigned sig_size = sig->value_size();
+diff --git a/vvp/vthread.cc b/vvp/vthread.cc
+index f251b346..ae1812da 100644
+--- a/vvp/vthread.cc
++++ b/vvp/vthread.cc
+@@ -1513,7 +1513,7 @@ bool of_ASSIGN_VEC4_OFF_D(vthread_t thr, vvp_code_t cp)
+       if (thr->flags[4] == BIT4_1)
+ 	    return true;
+ 
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (cp->net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(cp->net->fil);
+       assert(sig);
+ 
+       if (!resize_rval_vec(val, off, sig->value_size()))
+@@ -1539,7 +1539,7 @@ bool of_ASSIGN_VEC4_OFF_E(vthread_t thr, vvp_code_t cp)
+       if (thr->flags[4] == BIT4_1)
+ 	    return true;
+ 
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (cp->net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(cp->net->fil);
+       assert(sig);
+ 
+       if (!resize_rval_vec(val, off, sig->value_size()))
+@@ -1565,7 +1565,7 @@ bool of_ASSIGN_VEC4D(vthread_t thr, vvp_code_t cp)
+ 
+       vvp_vector4_t value = thr->pop_vec4();
+ 
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (cp->net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(cp->net->fil);
+       assert(sig);
+ 
+       schedule_assign_vector(ptr, 0, sig->value_size(), value, del);
+@@ -1581,7 +1581,7 @@ bool of_ASSIGN_VEC4E(vthread_t thr, vvp_code_t cp)
+       vvp_net_ptr_t ptr (cp->net, 0);
+       vvp_vector4_t value = thr->pop_vec4();
+ 
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (cp->net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(cp->net->fil);
+       assert(sig);
+ 
+       if (thr->ecount == 0) {
+@@ -1749,7 +1749,7 @@ static void do_init_func_real_ret_val(vthread_t thr, vthread_t child,
+ 				      vpiScopeFunction*scope_func)
+ {
+       if (scope_func->func_ret_val) {
+-	    const vvp_signal_value*sig = dynamic_cast<vvp_signal_value*>(scope_func->func_ret_val->fil);
++	    const vvp_signal_value*sig = vvp_signal_value_of(scope_func->func_ret_val->fil);
+ 	    assert(sig);
+ 	    thr->push_real(sig->real_value());
+       } else {
+@@ -1828,7 +1828,7 @@ static void do_init_func_vec4_ret_val(vthread_t thr, vthread_t child,
+       thr->push_vec4(vvp_vector4_t(scope_func->get_func_width(), scope_func->get_func_init_val()));
+       if (scope_func->func_ret_val) {
+ 	      // We have a static function return value, so load the old value.
+-	    const vvp_signal_value*sig = dynamic_cast<vvp_signal_value*>(scope_func->func_ret_val->fil);
++	    const vvp_signal_value*sig = vvp_signal_value_of(scope_func->func_ret_val->fil);
+ 	    assert(sig);
+ 	    sig->vec4_value(thr->peek_vec4());
+       }
+@@ -1959,7 +1959,7 @@ bool of_CASSIGN_VEC4_OFF(vthread_t thr, vvp_code_t cp)
+ 	/* Remove any previous continuous assign to this net. */
+       cassign_unlink(net);
+ 
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(net->fil);
+       assert(sig);
+ 
+       if (base < 0 && (wid <= (unsigned)-base))
+@@ -2779,7 +2779,7 @@ bool of_DEASSIGN(vthread_t, vvp_code_t cp)
+       unsigned base  = cp->bit_idx[0];
+       unsigned width = cp->bit_idx[1];
+ 
+-      vvp_signal_value*fil = dynamic_cast<vvp_signal_value*> (net->fil);
++      vvp_signal_value*fil = vvp_signal_value_of(net->fil);
+       assert(fil);
+       vvp_fun_signal_vec*sig = dynamic_cast<vvp_fun_signal_vec*>(net->fun);
+       assert(sig);
+@@ -4245,7 +4245,7 @@ bool of_FORCE_VEC4_OFF(vthread_t thr, vvp_code_t cp)
+ 	// vvp_net_t::force_vec4 propagates all the bits of the
+ 	// forced vector value, regardless of the mask. This
+ 	// ensures the unforced bits retain their current value.
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*>(net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(net->fil);
+       assert(sig);
+       sig->vec4_value(tmp);
+ 
+@@ -4428,7 +4428,7 @@ bool of_IX_GETV(vthread_t thr, vvp_code_t cp)
+       unsigned index = cp->bit_idx[0];
+       vvp_net_t*net = cp->net;
+ 
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*>(net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(net->fil);
+       if (sig == 0) {
+ 	    assert(net->fil);
+ 	    cerr << thr->get_fileline()
+@@ -4459,7 +4459,7 @@ bool of_IX_GETV_S(vthread_t thr, vvp_code_t cp)
+       unsigned index = cp->bit_idx[0];
+       vvp_net_t*net = cp->net;
+ 
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*>(net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(net->fil);
+       if (sig == 0) {
+ 	    assert(net->fil);
+ 	    cerr << thr->get_fileline()
+@@ -4994,7 +4994,7 @@ bool of_LOAD_VEC4(vthread_t thr, vvp_code_t cp)
+ 
+ 	// For the %load to work, the functor must actually be a
+ 	// signal functor. Only signals save their vector value.
+-      vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (net->fil);
++      vvp_signal_value*sig = vvp_signal_value_of(net->fil);
+       if (sig == 0) {
+ 	    cerr << thr->get_fileline()
+ 	         << "%load/v error: Net arg not a signal? "
+@@ -9006,7 +9006,7 @@ bool of_STORE_STRA(vthread_t thr, vvp_code_t cp)
+ bool of_STORE_VEC4(vthread_t thr, vvp_code_t cp)
+ {
+       vvp_net_ptr_t ptr(cp->net, 0);
+-      const vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (cp->net->fil);
++      const vvp_signal_value*sig = vvp_signal_value_of(cp->net->fil);
+       unsigned off_index = cp->bit_idx[0];
+       unsigned int wid = cp->bit_idx[1];
+ 
+@@ -9687,7 +9687,7 @@ bool of_LOAD_VIF(vthread_t thr, vvp_code_t cp)
+ 
+       switch (member.kind) {
+ 	  case vif_member_s::VEC4: {
+-		const vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (member.net->fil);
++		const vvp_signal_value*sig = vvp_signal_value_of(member.net->fil);
+ 		assert(sig);
+ 		vvp_vector4_t val;
+ 		sig->vec4_value(val);
+@@ -9733,7 +9733,7 @@ bool of_STORE_VIF(vthread_t thr, vvp_code_t cp)
+ 		int64_t off;
+ 		bool off_ok = vif_pop_offset(thr, off);
+ 		vvp_vector4_t val = thr->pop_vec4();
+-		const vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (member.net->fil);
++		const vvp_signal_value*sig = vvp_signal_value_of(member.net->fil);
+ 		assert(sig);
+ 		unsigned sig_wid = sig->value_size();
+ 		if (!off_ok || !resize_rval_vec(val, off, sig_wid))
+@@ -9786,7 +9786,7 @@ bool of_ASSIGN_VIF(vthread_t thr, vvp_code_t cp)
+ 		int64_t off;
+ 		bool off_ok = vif_pop_offset(thr, off);
+ 		vvp_vector4_t val = thr->pop_vec4();
+-		const vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (member.net->fil);
++		const vvp_signal_value*sig = vvp_signal_value_of(member.net->fil);
+ 		assert(sig);
+ 		unsigned sig_wid = sig->value_size();
+ 		if (!off_ok || !resize_rval_vec(val, off, sig_wid))
+@@ -9871,7 +9871,7 @@ bool of_EVENT_VIF(vthread_t thr, vvp_code_t cp)
+ 		  assert(fun);
+ 		  event->fun->recv_string(vvp_net_ptr_t(event, 0), fun->get_string(), 0);
+ 	    } else {
+-		  const vvp_signal_value*sig = dynamic_cast<vvp_signal_value*> (member.net->fil);
++		  const vvp_signal_value*sig = vvp_signal_value_of(member.net->fil);
+ 		  assert(sig);
+ 		  vvp_vector4_t val;
+ 		  sig->vec4_value(val);
+diff --git a/vvp/vvp_net.h b/vvp/vvp_net.h
+index cf8f58dd..f8ae2551 100644
+--- a/vvp/vvp_net.h
++++ b/vvp/vvp_net.h
+@@ -1292,12 +1292,19 @@ class vvp_net_fun_t {
+  * The filter object also provides an implementation hooks for
+  * force/release.
+  */
++class vvp_signal_value;
++
+ class vvp_net_fil_t  : public vvp_vpi_callback {
+ 
+     public:
+       vvp_net_fil_t();
+       virtual ~vvp_net_fil_t() override;
+ 
++	// Filters that also hold a signal value return it here. This
++	// replaces a dynamic_cast across the two base classes, which is
++	// expensive and was done on every signal read by a thread.
++      virtual vvp_signal_value* as_signal_value() { return nullptr; }
++
+     public:
+       enum prop_t { STOP=0, PROP, REPL };
+ 
+@@ -1390,6 +1397,11 @@ class vvp_net_fil_t  : public vvp_vpi_callback {
+       class vvp_net_t*force_link_;
+ };
+ 
++inline vvp_signal_value* vvp_signal_value_of(vvp_net_fil_t*fil)
++{
++      return fil ? fil->as_signal_value() : nullptr;
++}
++
+ /* **** Some core net functions **** */
+ 
+ /*
+diff --git a/vvp/vvp_net_sig.cc b/vvp/vvp_net_sig.cc
+index df2f3e6f..c3b91785 100644
+--- a/vvp/vvp_net_sig.cc
++++ b/vvp/vvp_net_sig.cc
+@@ -420,7 +420,7 @@ void vvp_var_ref::get_vec4(vvp_vector4_t&val) const
+ 	    return;
+       }
+       read_in_context rc (ctx_);
+-      dynamic_cast<vvp_signal_value*>(net_->fil)->vec4_value(val);
++      vvp_signal_value_of(net_->fil)->vec4_value(val);
+ }
+ 
+ double vvp_var_ref::get_real() const
+diff --git a/vvp/vvp_net_sig.h b/vvp/vvp_net_sig.h
+index dafc29bc..9d08227c 100644
+--- a/vvp/vvp_net_sig.h
++++ b/vvp/vvp_net_sig.h
+@@ -151,6 +151,7 @@ class vvp_var_ref : public vvp_object {
+ class automatic_signal_base : public vvp_signal_value, public vvp_net_fil_t {
+ 
+     public:
++      vvp_signal_value* as_signal_value() override { return this; }
+       automatic_signal_base() { }
+ 
+ 	// Make this variable a ref formal, by reserving a slot in the
+@@ -467,6 +468,7 @@ class vvp_fun_signal_object_aa : public vvp_fun_signal_object, public automatic_
+ class vvp_wire_base  : public vvp_net_fil_t, public vvp_signal_value {
+ 
+     public:
++      vvp_signal_value* as_signal_value() override { return this; }
+       vvp_wire_base();
+       ~vvp_wire_base() override;
+ 
+diff --git a/vvp/words.cc b/vvp/words.cc
+index f419f286..fc648420 100644
+--- a/vvp/words.cc
++++ b/vvp/words.cc
+@@ -201,7 +201,7 @@ void compile_variable(char*label, char*name,
+ 	    net->fil = new vvp_wire_vec4(wid, init);
+             net->fun = new vvp_fun_signal4_sa(wid);
+       }
+-      const vvp_signal_value*vfil = dynamic_cast<vvp_signal_value*>(net->fil);
++      const vvp_signal_value*vfil = vvp_signal_value_of(net->fil);
+ 
+       define_functor_symbol(label, net);
+ 
+-- 
+2.43.0
+

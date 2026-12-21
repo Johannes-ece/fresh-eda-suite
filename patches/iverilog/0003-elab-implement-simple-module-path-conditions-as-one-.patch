@@ -1,7 +1,7 @@
 From 1614f2113ef02e80b539314c0a995619a28605c1 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 16:45:24 +0000
-Subject: [PATCH 3/5] elab: implement simple module path conditions as one UDP
+Subject: [PATCH 3/7] elab: implement simple module path conditions as one UDP
 Upstream-PR: none
 Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
 

@@ -105,11 +105,10 @@ The Nix base (compilers, libraries, the recipes we start from) is the `nixpkgs` 
 - A patch that stops applying to a new head is rebased on its fork branch first, then
   refreshed here.
 
-Current queue: [`patches/iverilog`](patches/iverilog), five commits for faster SDF gate-level
-simulation: two of [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131)
-(indexed scope lookup during annotation, fewer allocations in path and INTERCONNECT events) and
-three of the fork branch `claude/sdf-speed-2` (simple module path conditions as one UDP,
-`$realtime` as an instruction, timing check terminals looked up once).
+Current queue: [`patches/iverilog`](patches/iverilog), the seven commits of the fork branch
+`claude/sdf-speed-2` for faster SDF gate-level simulation. The first two are also
+[steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131); the list is in
+[`patches/README.md`](patches/README.md).
 
 ## Tests
 
