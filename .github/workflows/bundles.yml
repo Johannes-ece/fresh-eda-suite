@@ -1,0 +1,156 @@
+# fresh-eda-suite bundles: one relocatable tarball per tool (bin/ plus bundled libraries) for
+# machines that take tools per job. Built in the manylinux_2_28 image (glibc 2.28), OpenROAD with
+# Bazel on the runner; each bundle is smoke-tested in clean ubuntu:20.04 and ubuntu:22.04
+# containers. With a tag given, the bundles, their sha256 files and the tool_builds YAML are
+# published as a prerelease. Nothing is deployed anywhere.
+name: bundles
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Prerelease tag to publish (empty: build and test only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bundles-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [iverilog, verilator, yosys, magic, netgen, klayout]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prepare the source
+        id: prep
+        run: python3 bundles/prepare.py ${{ matrix.tool }} --src src --github-output "$GITHUB_OUTPUT"
+      - name: Build in manylinux_2_28
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w quay.io/pypa/manylinux_2_28_x86_64 \
+            bash bundles/build.sh ${{ matrix.tool }} /w/src /w/out ${{ steps.prep.outputs.name }} \
+            ${{ steps.prep.outputs.pgo }}
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.tool }}
+          path: out/
+          retention-days: 7
+          compression-level: 0
+
+  openroad:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, patched]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Prepare the source
+        id: prep
+        run: |
+          python3 bundles/prepare.py openroad --variant ${{ matrix.variant }} --src src \
+            --github-output "$GITHUB_OUTPUT"
+          git -C src status --short | head -20
+      - name: Build with bazelisk
+        working-directory: src
+        run: |
+          start=$(date +%s)
+          bazelisk build //:openroad 2>&1 | tee ../bazel.log
+          echo "build seconds: $(( $(date +%s) - start ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^INFO: [0-9,]+ processes' ../bazel.log | tee -a "$GITHUB_STEP_SUMMARY"
+          bazelisk cquery --output=files //:openroad 2>/dev/null | head -n 1 > ../openroad-path
+      - name: Bundle
+        run: |
+          sudo apt-get install -y -q patchelf >/dev/null
+          source bundles/lib.sh
+          root="$RUNNER_TEMP/pack/${{ steps.prep.outputs.name }}"
+          mkdir -p "$root/bin"
+          install -m 755 "src/$(cat openroad-path)" "$root/bin/openroad"
+          cp src/LICENSE "$root/LICENSE.openroad"
+          cp LICENSE "$root/LICENSE.fresh-eda-suite"
+          ldd "$root/bin/openroad" || true
+          fes_bundle_libs "$root"
+          echo "max GLIBC needed: $(fes_max_glibc "$root")" | tee -a "$GITHUB_STEP_SUMMARY"
+          fes_pack "$root" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-openroad-${{ matrix.variant }}
+          path: out/
+          retention-days: 7
+          compression-level: 0
+
+  smoke:
+    needs: [build, openroad]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:20.04", "ubuntu:22.04"]
+        bundle:
+          - {artifact: iverilog, tool: iverilog}
+          - {artifact: verilator, tool: verilator}
+          - {artifact: yosys, tool: yosys}
+          - {artifact: magic, tool: magic}
+          - {artifact: netgen, tool: netgen}
+          - {artifact: klayout, tool: klayout}
+          - {artifact: openroad-baseline, tool: openroad}
+          - {artifact: openroad-patched, tool: openroad}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-${{ matrix.bundle.artifact }}
+          path: dl
+      - name: Check and unpack
+        run: |
+          cd dl && sha256sum -c ./*.sha256 && cd ..
+          mkdir -p b && tar -C b -xJf dl/*.tar.xz && ls b
+          python3 pgo/gen_gls.py --out gls --flops 200 --depth 4 --cycles 200 --seed 3
+      - name: Smoke test in ${{ matrix.image }}
+        run: |
+          top=$(ls b)
+          docker run --rm -v "$PWD:/fes:ro" -e FES_GLS=/fes/gls ${{ matrix.image }} \
+            bash /fes/bundles/smoke.sh ${{ matrix.bundle.tool }} "/fes/b/$top" | tee smoke.txt
+          grep -E '^(PASS|FAIL|smoke:)' smoke.txt | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: smoke
+    # Only when every bundle passed its smoke tests in both images.
+    if: ${{ inputs.release != '' && success() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: dl
+          merge-multiple: true
+      - name: Write the tool_builds YAML
+        run: |
+          ls -l dl
+          python3 bundles/tumgrid_yaml.py --tag "${{ inputs.release }}" \
+            --out dl/tumgrid-tool-builds.yaml dl/*.tar.xz
+          cat dl/tumgrid-tool-builds.yaml
+      - name: Publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ inputs.release }}" --prerelease --target "$GITHUB_SHA" \
+            --title "Tool bundles ${{ inputs.release }}" \
+            --notes "Relocatable tool bundles (bin/ plus libraries) built on manylinux_2_28 (glibc 2.28) at the commits of suite.lock in $GITHUB_SHA, smoke-tested in ubuntu:20.04 and ubuntu:22.04 (workflow run $GITHUB_RUN_ID). tumgrid-tool-builds.yaml lists tool, version, sha256 and bin_dirs. Code-only tool binaries; each tool keeps its own licence." \
+            dl/*.tar.xz dl/*.sha256 dl/tumgrid-tool-builds.yaml

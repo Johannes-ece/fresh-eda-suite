@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""prepare: fetch one tool's locked source for a bundle build and apply its patch queue.
+
+Usage: bundles/prepare.py TOOL --src DIR [--variant baseline|patched] [--github-output FILE]
+
+Reads suite.lock, checks out the tool's locked commit (with submodules) into DIR, applies the
+tool's patches in the patched variant, and prints the bundle name and version. With
+--github-output it also appends name=, version=, rev= and pgo= lines to that file.
+
+Exit code: 0, 1 if a command fails, 2 for wrong usage. Needs git and Python 3.11.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def git(*args: str, cwd: Path) -> None:
+    """Run a git command in a directory; raise on failure."""
+    subprocess.run(["git", *args], cwd=cwd, check=True)
+
+
+def version_of(describe: str) -> str:
+    """Turn a describe string into a version, as nix/lock.nix does."""
+    match = re.match(r"([A-Za-z0-9]*-)?v?([0-9].*)", describe)
+    return (match.group(2) if match else describe).replace("_", ".")
+
+
+def main() -> int:
+    """Prepare the source; see the module docstring."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("tool")
+    parser.add_argument("--src", type=Path, required=True)
+    parser.add_argument("--variant", choices=["baseline", "patched"], default="patched")
+    parser.add_argument("--github-output", type=Path)
+    args = parser.parse_args()
+
+    lock = tomllib.loads((ROOT / "suite.lock").read_text())
+    entry = lock["tools"].get(args.tool) or lock.get("external", {}).get(args.tool)
+    if entry is None:
+        parser.error(f"unknown tool {args.tool}")
+
+    src = args.src
+    src.mkdir(parents=True, exist_ok=True)
+    git("init", "-q", cwd=src)
+    git("fetch", "-q", "--depth", "1", entry["repo"], entry["rev"], cwd=src)
+    git("checkout", "-q", "FETCH_HEAD", cwd=src)
+    git("submodule", "update", "-q", "--init", "--recursive", "--depth", "1", cwd=src)
+
+    patches = entry.get("patches", []) if args.variant == "patched" else []
+    for patch in patches:
+        git("apply", "--whitespace=nowarn", str(ROOT / "patches" / args.tool / patch), cwd=src)
+
+    describe = entry.get("describe", entry["rev"][:9])
+    version = version_of(describe)
+    if patches:
+        version += f"-fes{len(patches)}"
+    pgo = args.variant == "patched" and bool(entry.get("pgo", False))
+    if pgo:
+        version += "-pgo"
+    version = re.sub(r"[^A-Za-z0-9._-]", "-", version)
+    name = f"fes-{args.tool}-{version}"
+    print(f"{name} (rev {entry['rev'][:12]}, {len(patches)} patches, pgo {pgo})")
+    if args.github_output:
+        with args.github_output.open("a") as out:
+            out.write(f"name={name}\nversion={version}\nrev={entry['rev']}\n")
+            out.write(f"pgo={'1' if pgo else '0'}\npatches={len(patches)}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        print(f"prepare: {error}", file=sys.stderr)
+        sys.exit(1)
