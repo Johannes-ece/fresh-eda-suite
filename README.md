@@ -87,7 +87,13 @@ from the Nix build; OpenROAD is built with Bazel on the CI runner and needs glib
 Each bundle is smoke-tested in clean `ubuntu:20.04` and `ubuntu:22.04` containers. Tools: Icarus
 (patched, PGO), Verilator, Yosys with its slang front end, Magic, Netgen, KLayout (batch use:
 Ruby and Python, no Qt script binding), OpenROAD with OpenSTA (without and with
-`patches/openroad`).
+`patches/openroad` and `patches/opensta`). `openroad -version` prints the locked commit and the
+patch level, for example `c69772094-fes3-sta6` for three OpenROAD and six OpenSTA patches.
+
+Before a release, baseline and patched OpenROAD route the same public design, OpenROAD's own
+`gcd_nangate45` flow test, twice each ([`bundles/identity.sh`](bundles/identity.sh)). The
+routed DEF, the final DEF, the detailed-route DRC report and count and the STA report must be
+byte-identical; a difference fails the workflow and nothing is published.
 
 ```sh
 tar -xJf fes-yosys-<version>.tar.xz
@@ -128,9 +134,10 @@ The Nix base (compilers, libraries, the recipes we start from) is the `nixpkgs` 
 Current queue: [`patches/iverilog`](patches/iverilog), the seven commits of the fork branch
 `claude/sdf-speed-2` for faster SDF gate-level simulation (the first two are also
 [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131)), and
-[`patches/openroad`](patches/openroad), the one detailed-router commit of the fork branch
-`claude/gallant-euler-wdi9m1` that applies to the locked OpenROAD; the others conflict and wait
-for that branch's rebase. The list, with the conflicts, is in
+[`patches/openroad`](patches/openroad), the three detailed-router and DRC commits of the fork
+branch `claude/speedup-master`, which sits on the locked OpenROAD commit, and
+[`patches/opensta`](patches/opensta), the six timing-search commits of the OpenSTA fork branch
+`claude/speedup-openroad`, which sits on that commit's OpenSTA submodule. The list is in
 [`patches/README.md`](patches/README.md).
 
 ### Icarus with PGO and LTO

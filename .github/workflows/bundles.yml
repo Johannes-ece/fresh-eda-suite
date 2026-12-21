@@ -71,12 +71,30 @@ jobs:
           git -C src status --short | head -20
       - name: Build with bazelisk
         working-directory: src
+        # tools/workspace_status.sh stamps OPENROAD_VERSION instead of `git describe --dirty`:
+        # the locked commit and the patch level (-fesN OpenROAD, -staM OpenSTA patches).
+        env:
+          OPENROAD_VERSION: ${{ steps.prep.outputs.version }}
         run: |
           start=$(date +%s)
           bazelisk build //:openroad 2>&1 | tee ../bazel.log
           echo "build seconds: $(( $(date +%s) - start ))" | tee -a "$GITHUB_STEP_SUMMARY"
           grep -E '^INFO: [0-9,]+ processes' ../bazel.log | tee -a "$GITHUB_STEP_SUMMARY"
           bazelisk cquery --output=files //:openroad 2>/dev/null | head -n 1 > ../openroad-path
+          stamped=$("$(cat ../openroad-path)" -version | head -n 1)
+          echo "openroad -version: $stamped" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$stamped" = "$OPENROAD_VERSION"
+      - name: Keep the flow test of the identity check
+        if: matrix.variant == 'baseline'
+        run: |
+          tar -C src/test -cf openroad-test.tar gcd_nangate45.v gcd_nangate45.sdc \
+            gcd_nangate45.tcl helpers.tcl flow_helpers.tcl flow.tcl Nangate45
+      - uses: actions/upload-artifact@v4
+        if: matrix.variant == 'baseline'
+        with:
+          name: openroad-test
+          path: openroad-test.tar
+          retention-days: 7
       - name: Bundle
         run: |
           sudo apt-get install -y -q patchelf >/dev/null
@@ -133,8 +151,48 @@ jobs:
             bash /fes/bundles/smoke.sh ${{ matrix.bundle.tool }} "/fes/b/$top" | tee smoke.txt
           grep -E '^(PASS|FAIL|smoke:)' smoke.txt | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
 
+  identity:
+    # Baseline and patched OpenROAD route the same public design (OpenROAD's gcd_nangate45 flow
+    # test, twice each); the routed DEF, the DRC report and count and the STA report must be
+    # byte-identical. Any difference fails the job, and with it the release.
+    needs: openroad
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-openroad-*
+          path: dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: openroad-test
+          path: dl/openroad-test
+      - name: Unpack
+        run: |
+          for variant in baseline patched; do
+            (cd "dl/bundle-openroad-$variant" && sha256sum -c ./*.sha256)
+            mkdir -p "b/$variant"
+            tar -C "b/$variant" -xJf dl/bundle-openroad-$variant/*.tar.xz
+          done
+          mkdir -p test && tar -C test -xf dl/openroad-test/openroad-test.tar
+          nproc
+      - name: Route with both and compare
+        run: |
+          status=0
+          bash bundles/identity.sh "b/baseline/$(ls b/baseline)" "b/patched/$(ls b/patched)" \
+            test identity || status=$?
+          cat identity/identity.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: identity-gcd-nangate45
+          path: identity/
+          retention-days: 14
+
   release:
-    needs: smoke
+    needs: [smoke, identity]
     # Only when every bundle passed its smoke tests in both images.
     if: ${{ inputs.release != '' && success() }}
     runs-on: ubuntu-24.04

@@ -1,0 +1,40 @@
+From 8960d4cd92fcf66d236abb32b13a4659b3fdc618 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:24:07 +0000
+Subject: [PATCH 2/3] drc: use the route shape boxes to skip shorts between
+ fixed shapes
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/OpenROAD/tree/claude/speedup-master
+
+The check intersected all route polygons of both nets with the marker
+only to see whether the result is empty. hasRouteOverlap() answers that.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG9F35syd1vpVE3CrKg
+---
+ openroad/drc/src/gc/FlexGC_main.cpp | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/openroad/drc/src/gc/FlexGC_main.cpp b/openroad/drc/src/gc/FlexGC_main.cpp
+index df09953f32..908ed929ec 100644
+--- a/openroad/drc/src/gc/FlexGC_main.cpp
++++ b/openroad/drc/src/gc/FlexGC_main.cpp
+@@ -723,12 +723,8 @@ bool FlexGCWorker::Impl::checkMetalSpacing_short_skipFixed(
+   if (gtl::delta(markerRect, gtl::VERTICAL) == 0) {
+     gtl::bloat(bloatMarkerRect, gtl::VERTICAL, 1);
+   }
+-  using boost::polygon::operators::operator&;
+-  auto& polys1 = net1->getPolygons(layerNum, false);
+-  auto intersection_polys1 = polys1 & bloatMarkerRect;
+-  auto& polys2 = net2->getPolygons(layerNum, false);
+-  auto intersection_polys2 = polys2 & bloatMarkerRect;
+-  return gtl::empty(intersection_polys1) && gtl::empty(intersection_polys2);
++  return !net1->hasRouteOverlap(layerNum, bloatMarkerRect)
++         && !net2->hasRouteOverlap(layerNum, bloatMarkerRect);
+ }
+ 
+ bool FlexGCWorker::Impl::checkMetalSpacing_short_skipSameNet(
+-- 
+2.43.0
+

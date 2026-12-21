@@ -1,0 +1,34 @@
+From 2e3fe3b0a646c0b68f9c280625ace158700220f6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 21:54:40 +0000
+Subject: [PATCH 5/6] TagGroupBldr::copyPaths: copy required times as before
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/OpenSTA/tree/claude/speedup-openroad
+
+The merged fast path kept the destination's required times; this version
+of copyPaths copies the builder's paths unchanged.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG9F35syd1vpVE3CrKg
+---
+ search/TagGroup.cc | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/search/TagGroup.cc b/search/TagGroup.cc
+index 71d5400f..3c252168 100644
+--- a/search/TagGroup.cc
++++ b/search/TagGroup.cc
+@@ -396,9 +396,7 @@ TagGroupBldr::copyPaths(TagGroup *tag_group,
+         found_all = false;
+         break;
+       }
+-      const Required required = paths[group_path_index].required();
+       paths[group_path_index] = paths_[itr->second];
+-      paths[group_path_index].setRequired(required);
+     }
+     if (found_all)
+       return;
+-- 
+2.43.0
+

@@ -209,23 +209,37 @@ check = false
 flags = []
 
 # OpenROAD (with OpenSTA as its submodule) builds only with Bazel since 1 November 2026; no Nix
-# recipe exists for that. CI builds the locked commit with bazelisk as an experiment (see
-# .github/workflows/openroad.yml); the flake does not read this table.
+# recipe exists for that. CI builds the locked commit with bazelisk (.github/workflows/physical.yml
+# and bundles.yml); the flake does not read this table.
 
 [external.openroad]
 repo = "https://github.com/The-OpenROAD-Project/OpenROAD"
 branch = "master"
-rev = "0e29bece24760946fa3a09c9a09e91fb18e17f8a"
+rev = "c697720943f05f9be2cb52d9778f25c080a7b71c"
+date = "2026-12-21"
 build = "bazelisk build //:openroad"
 licence = "BSD-3-Clause (OpenSTA: GPL-3.0)"
-# Rebased by cherry-pick from Johannes-ece/OpenROAD claude/gallant-euler-wdi9m1; the commits of
-# that branch that conflict with this head are listed in patches/README.md, not applied.
-patches = ["0001-drt-reuse-the-spacing-lookup-per-prl-in-modMinSpacin.patch"]
-patch_source = "https://github.com/Johannes-ece/OpenROAD/tree/claude/gallant-euler-wdi9m1"
-# The OpenSTA submodule (openroad/sta) of this commit; patches/opensta is empty: both commits
-# of Johannes-ece/OpenSTA claude/gallant-euler-wdi9m1 conflict with it.
+# The three drt/drc commits of Johannes-ece/OpenROAD claude/speedup-master, which sits on this
+# commit. Its sta-pointer commit is replaced by sta_patches; its ci commit is not taken.
+patches = [
+  "0001-drt-make-the-maze-search-do-less-work-per-step.patch",
+  "0002-drc-use-the-route-shape-boxes-to-skip-shorts-between.patch",
+  "0003-drt-start-the-slowest-workers-of-a-batch-first.patch",
+]
+patch_source = "https://github.com/Johannes-ece/OpenROAD/tree/claude/speedup-master"
+# The OpenSTA submodule of this commit, and the six commits of Johannes-ece/OpenSTA
+# claude/speedup-openroad on it (patches/opensta), applied there in the patched variant.
+sta_path = "openroad/sta"
 sta_rev = "480a5f4e7f0c015f8930bbd5c3d1d7dada48d3ad"
-sta_patches = []
+sta_patches = [
+  "0001-Genclks-queue-each-vertex-once-while-waiting-in-the-.patch",
+  "0002-Speed-up-arrival-search-tag-group-building-with-CRPR.patch",
+  "0003-Fix-CRPR-tag-group-speed-up-for-incremental-updates.patch",
+  "0004-Avoid-repeated-lookups-in-required-search-CRPR-pruni.patch",
+  "0005-TagGroupBldr-copyPaths-copy-required-times-as-before.patch",
+  "0006-PathVisitor-evaluate-each-arc-of-an-edge-once-per-vi.patch",
+]
+sta_patch_source = "https://github.com/Johannes-ece/OpenSTA/tree/claude/speedup-openroad"
 
 # Components that come in as git submodules of a tool above, at the commit that tool pins.
 # Informational: the build uses whatever the parent's submodule points to. update-lock.py

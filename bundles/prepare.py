@@ -4,7 +4,9 @@
 Usage: bundles/prepare.py TOOL --src DIR [--variant baseline|patched] [--github-output FILE]
 
 Reads suite.lock, checks out the tool's locked commit (with submodules) into DIR, applies the
-tool's patches in the patched variant, and prints the bundle name and version. With
+tool's patches in the patched variant (for OpenROAD also its OpenSTA patches, inside the
+submodule), and prints the bundle name and version. The version is the locked describe string
+(or commit) with -fesN for N patches, -staM for M OpenSTA patches and -pgo. With
 --github-output it also appends name=, version=, rev= and pgo= lines to that file.
 
 Exit code: 0, 1 if a command fails, 2 for wrong usage. Needs git and Python 3.11.
@@ -60,11 +62,26 @@ def main() -> int:
     patches = entry.get("patches", []) if args.variant == "patched" else []
     for patch in patches:
         git("apply", "--whitespace=nowarn", str(ROOT / "patches" / args.tool / patch), cwd=src)
+    # OpenROAD's OpenSTA queue applies inside the submodule, at its locked commit.
+    sta_patches = entry.get("sta_patches", []) if args.variant == "patched" else []
+    if "sta_rev" in entry:
+        sta = src / entry["sta_path"]
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=sta, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        if head != entry["sta_rev"]:
+            print(f"prepare: {entry['sta_path']} is at {head}, suite.lock says {entry['sta_rev']}",
+                  file=sys.stderr)
+            return 1
+    for patch in sta_patches:
+        git("apply", "--whitespace=nowarn", str(ROOT / "patches" / "opensta" / patch),
+            cwd=src / entry["sta_path"])
 
     describe = entry.get("describe", entry["rev"][:9])
     version = version_of(describe)
     if patches:
         version += f"-fes{len(patches)}"
+    if sta_patches:
+        version += f"-sta{len(sta_patches)}"
     pgo = args.variant == "patched" and bool(entry.get("pgo", False))
     if pgo:
         version += "-pgo"
@@ -76,7 +93,8 @@ def main() -> int:
         tag = describe + (f"+fes.{len(patches)}" if patches else "") + ("+pgo" if pgo else "")
         (src / "release_tag.h").write_text(f'#define VERSION_TAG "{tag}"\n')
         shutil.rmtree(src / ".git")
-    print(f"{name} (rev {entry['rev'][:12]}, {len(patches)} patches, pgo {pgo})")
+    print(f"{name} (rev {entry['rev'][:12]}, {len(patches)} patches, "
+          f"{len(sta_patches)} OpenSTA patches, pgo {pgo})")
     if args.github_output:
         with args.github_output.open("a") as out:
             out.write(f"name={name}\nversion={version}\nrev={entry['rev']}\n")

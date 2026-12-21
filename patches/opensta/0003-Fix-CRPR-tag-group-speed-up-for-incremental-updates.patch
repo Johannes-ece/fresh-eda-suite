@@ -1,0 +1,93 @@
+From 449c451044816455b5cd9241de96983abb566e9d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 21:35:58 +0000
+Subject: [PATCH 3/6] Fix CRPR tag-group speed-up for incremental updates
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/OpenSTA/tree/claude/speedup-openroad
+
+- TagGroupBldr::insertPath keeps the last path inserted for a matching
+  tag, as the ordered map's operator[] did. emplace kept the first,
+  which matters when copied generated clock source paths match a
+  propagated tag after an incremental delay change.
+- ClkInfo holds its CRPR clock path by vertex instead of by the edge
+  into it. Edge ids are reused after netlist edits while a ClkInfo
+  stays in use, so the cached vertex id and the live one could disagree.
+- sortedPaths() returns a reference instead of a copy.
+
+After 12 cell swaps on the critical paths of a 38k-instance design with
+incremental updates, the slacks of all 132k pins and all path reports
+are byte-identical to master.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG9F35syd1vpVE3CrKg
+---
+ search/ClkInfo.cc  | 6 +++++-
+ search/TagGroup.cc | 6 ++++--
+ search/TagGroup.hh | 2 +-
+ 3 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/search/ClkInfo.cc b/search/ClkInfo.cc
+index 19442e81..6a84470c 100644
+--- a/search/ClkInfo.cc
++++ b/search/ClkInfo.cc
+@@ -54,7 +54,7 @@ ClkInfo::ClkInfo(Scene *scene,
+   clk_src_(clk_src),
+   gen_clk_src_(gen_clk_src),
+   crpr_clk_path_(is_propagated ? crpr_clk_path : nullptr),
+-  crpr_clk_vertex_id_(crpr_clk_path_.vertexId(sta)),
++  crpr_clk_vertex_id_(vertex_id_null),
+   uncertainties_(uncertainties),
+   insertion_(insertion),
+   latency_(latency),
+@@ -65,6 +65,10 @@ ClkInfo::ClkInfo(Scene *scene,
+   pulse_clk_sense_(pulse_clk_sense ? pulse_clk_sense->index() : 0),
+   min_max_index_(min_max->index())
+ {
++  // Hold the path by vertex rather than by the edge into it: edge ids are
++  // reused after netlist edits while this ClkInfo is still in use.
++  crpr_clk_path_.clearPrevPath(sta);
++  crpr_clk_vertex_id_ = crpr_clk_path_.vertexId(sta);
+   findHash(sta);
+ }
+ 
+diff --git a/search/TagGroup.cc b/search/TagGroup.cc
+index 474c543a..71d5400f 100644
+--- a/search/TagGroup.cc
++++ b/search/TagGroup.cc
+@@ -287,7 +287,9 @@ TagGroupBldr::insertPath(Tag *tag,
+ 
+ {
+   size_t path_index = paths_.size();
+-  path_index_map_.emplace(tag, path_index);
++  // Copied generated clock source paths can match a tag already here;
++  // the last path inserted wins.
++  path_index_map_.insert_or_assign(tag, path_index);
+   sorted_paths_valid_ = false;
+   paths_.emplace_back(vertex_, tag, arrival, prev_path, prev_edge, prev_arc, sta_);
+ 
+@@ -326,7 +328,7 @@ TagGroupBldr::pathIndexMap()
+   return path_index_map_;
+ }
+ 
+-TagPathIndexSeq
++const TagPathIndexSeq &
+ TagGroupBldr::sortedPaths() const
+ {
+   if (!sorted_paths_valid_) {
+diff --git a/search/TagGroup.hh b/search/TagGroup.hh
+index 837e020a..52d0c1df 100644
+--- a/search/TagGroup.hh
++++ b/search/TagGroup.hh
+@@ -192,7 +192,7 @@ public:
+   // Callers may erase entries, so this drops the sortedPaths() cache.
+   BldrPathIndexMap &pathIndexMap();
+   // Tags and their builder path indices ordered by TagMatchLess.
+-  TagPathIndexSeq sortedPaths() const;
++  const TagPathIndexSeq &sortedPaths() const;
+   bool matchCrprClkPin() const { return match_crpr_clk_pin_; }
+   // TagGroup::hash() of a group with the builder's tags.
+   size_t groupHash(const StaState *sta) const;
+-- 
+2.43.0
+

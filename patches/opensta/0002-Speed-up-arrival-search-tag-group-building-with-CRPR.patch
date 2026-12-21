@@ -1,0 +1,556 @@
+From d7d8819396d9052d4c412a136e3484aafc7f3b29 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 21:21:15 +0000
+Subject: [PATCH 2/6] Speed up arrival search tag-group building with CRPR
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/OpenSTA/tree/claude/speedup-openroad
+
+With CRPR, arrival tags are kept apart per CRPR clock pin, so a vertex
+can carry thousands of tags. TagGroupBldr kept them in a sorted vector
+map ordered by TagMatchLess: each lookup made O(log n) Tag::matchCmp
+calls, each insert also moved entries, and every comparison re-derived
+the CRPR clock vertex through Path::vertexId.
+
+- ClkInfo caches crprClkVertexId(), which its hash already computed.
+- TagGroupBldr uses an unordered_map with a hash and equality that agree
+  with Tag::matchCmp field for field.
+- findTagGroup probes the tag group set with the builder's tags. The
+  ordered map is built only for a new group, sorted by the same
+  TagMatchLess, outside tag_group_lock_; the set is searched again under
+  the lock before inserting.
+- copyPaths walks the group's map and looks tags up in the builder.
+
+On a 38k-instance routed design with 8k CRPR clock pins, every endpoint
+slack (setup and hold, 6 digits), full path reports, TNS/WNS and DRV
+checks are byte-identical at the slow corner, and the timing update with
+full reports goes from 80.6 s to 52.3 s single-threaded.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG9F35syd1vpVE3CrKg
+---
+ search/ClkInfo.cc  |   9 +--
+ search/ClkInfo.hh  |   4 +-
+ search/Search.cc   |  17 ++++-
+ search/TagGroup.cc | 183 ++++++++++++++++++++++++++++++++++++++++-----
+ search/TagGroup.hh |  68 +++++++++++++++--
+ 5 files changed, 247 insertions(+), 34 deletions(-)
+
+diff --git a/search/ClkInfo.cc b/search/ClkInfo.cc
+index 7f229d1b..19442e81 100644
+--- a/search/ClkInfo.cc
++++ b/search/ClkInfo.cc
+@@ -54,6 +54,7 @@ ClkInfo::ClkInfo(Scene *scene,
+   clk_src_(clk_src),
+   gen_clk_src_(gen_clk_src),
+   crpr_clk_path_(is_propagated ? crpr_clk_path : nullptr),
++  crpr_clk_vertex_id_(crpr_clk_path_.vertexId(sta)),
+   uncertainties_(uncertainties),
+   insertion_(insertion),
+   latency_(latency),
+@@ -82,7 +83,7 @@ ClkInfo::findHash(const StaState *sta)
+   if (crpr_clk_path_.isNull())
+     hashIncr(hash_, vertex_id_null);
+   else {
+-    hashIncr(hash_, crpr_clk_path_.vertexId(sta));
++    hashIncr(hash_, crpr_clk_vertex_id_);
+     hashIncr(hash_, crpr_clk_path_.tag(sta)->hash(false, sta));
+   }
+ 
+@@ -112,12 +113,6 @@ ClkInfo::minMax() const
+   return MinMax::find(min_max_index_);
+ }
+ 
+-VertexId
+-ClkInfo::crprClkVertexId(const StaState *sta) const
+-{
+-  return crpr_clk_path_.vertexId(sta);
+-}
+-
+ const MinMax *
+ ClkInfo::crprClkMinMax(const StaState *sta) const
+ {
+diff --git a/search/ClkInfo.hh b/search/ClkInfo.hh
+index 9ee6802d..8c865e70 100644
+--- a/search/ClkInfo.hh
++++ b/search/ClkInfo.hh
+@@ -79,7 +79,7 @@ public:
+   Path *crprClkPath(const StaState *sta);
+   const Path *crprClkPath(const StaState *sta) const;
+   const Path *crprClkPathRaw() const;
+-  VertexId crprClkVertexId(const StaState *sta) const;
++  VertexId crprClkVertexId(const StaState *) const { return crpr_clk_vertex_id_; }
+   const MinMax *crprClkMinMax(const StaState *sta) const;
+   bool hasCrprClkPin() const { return !crpr_clk_path_.isNull(); }
+   // This clk_info/tag is used for a generated clock source path.
+@@ -102,6 +102,8 @@ private:
+   const Pin *clk_src_;
+   const Pin *gen_clk_src_;
+   Path crpr_clk_path_;
++  // crpr_clk_path_.vertexId(), which Tag::matchCmp compares often.
++  VertexId crpr_clk_vertex_id_;
+   const ClockUncertainties *uncertainties_;
+   Arrival insertion_;
+   float latency_;
+diff --git a/search/Search.cc b/search/Search.cc
+index 915c6e8b..6675f6e1 100644
+--- a/search/Search.cc
++++ b/search/Search.cc
+@@ -1277,7 +1277,7 @@ ArrivalVisitor::hasPendingLoopPaths(Edge *edge) const
+   if (tag_bldr_ && tag_bldr_->hasLoopTag()) {
+     Vertex *from_vertex = edge->from(graph_);
+     TagGroup *prev_tag_group = search_->tagGroup(from_vertex);
+-    for (auto const [from_tag, path_index] : tag_bldr_->pathIndexMap()) {
++    for (auto const &[from_tag, path_index] : tag_bldr_->sortedPaths()) {
+       if (from_tag->isLoop()) {
+         // Loop false path exceptions apply to rise/fall edges so to_rf
+         // does not matter.
+@@ -1453,7 +1453,7 @@ void
+ ArrivalVisitor::pruneCrprArrivals()
+ {
+   CheckCrpr *crpr = search_->checkCrpr();
+-  PathIndexMap &path_index_map = tag_bldr_->pathIndexMap();
++  BldrPathIndexMap &path_index_map = tag_bldr_->pathIndexMap();
+   for (auto path_itr = path_index_map.cbegin(); path_itr != path_index_map.cend();) {
+     Tag *tag = path_itr->first;
+     size_t path_index = path_itr->second;
+@@ -2859,7 +2859,15 @@ TagGroup *
+ Search::findTagGroup(TagGroupBldr *tag_bldr,
+                      TagGroupSet *tag_group_cache)
+ {
+-  TagGroup probe(tag_bldr, this);
++  // Probe with the builder's tags; the ordered map of a new tag group
++  // is only built when the group is made.
++  PathIndexMap *probe_map = nullptr;
++  if (!tag_bldr->matchCrprClkPin())
++    probe_map = tag_bldr->makePathIndexMap(this);
++  std::unique_ptr<PathIndexMap> probe_map_owner(probe_map);
++  TagGroup probe = probe_map
++    ? TagGroup(probe_map, this)
++    : TagGroup(static_cast<const TagGroupBldr*>(tag_bldr), this);
+   if (tag_group_cache) {
+     TagGroup *tag_group = findKey(*tag_group_cache, &probe);
+     if (tag_group)
+@@ -2875,7 +2883,8 @@ Search::findTagGroup(TagGroupBldr *tag_bldr,
+   if (tag_group == nullptr) {
+     // Made without a lock; another thread may have made the same group
+     // meanwhile, and the one in the shard first is kept.
+-    TagGroup *new_group = tag_bldr->makeTagGroup(0, this);
++    TagGroup *new_group =
++      tag_bldr->makeTagGroup(0, tag_bldr->makePathIndexMap(this), this);
+     {
+       LockGuard shard_lock(shard.lock);
+       tag_group = findKey(*shard.tag_groups, &probe);
+diff --git a/search/TagGroup.cc b/search/TagGroup.cc
+index b5f28e28..474c543a 100644
+--- a/search/TagGroup.cc
++++ b/search/TagGroup.cc
+@@ -24,6 +24,12 @@
+ 
+ #include "TagGroup.hh"
+ 
++#include <algorithm>
++
++#include "Clock.hh"
++#include "ExceptionPath.hh"
++#include "Hash.hh"
++
+ #include "ClkInfo.hh"
+ #include "Debug.hh"
+ #include "Graph.hh"
+@@ -55,9 +61,19 @@ TagGroup::TagGroup(TagGroupIndex index,
+ {
+ }
+ 
+-TagGroup::TagGroup(TagGroupBldr *tag_bldr,
++TagGroup::TagGroup(const TagGroupBldr *tag_bldr,
++                   const StaState *sta) :
++  path_index_map_(nullptr),
++  probe_bldr_(tag_bldr),
++  hash_(tag_bldr->groupHash(sta)),
++  ref_count_(0),
++  own_path_map_(false)
++{
++}
++
++TagGroup::TagGroup(PathIndexMap *path_index_map,
+                    const StaState *sta) :
+-  path_index_map_(&tag_bldr->pathIndexMap()),
++  path_index_map_(path_index_map),
+   hash_(hash(path_index_map_,
+              sta)),
+   ref_count_(0),
+@@ -154,8 +170,10 @@ TagGroupBldr::TagGroupBldr(bool match_crpr_clk_pin,
+                            const StaState *sta) :
+   default_path_count_(sta->scenes().size() * RiseFall::index_count
+                       * MinMax::index_count),
+-  path_index_map_(TagMatchLess(match_crpr_clk_pin,
+-                               sta)),
++  match_crpr_clk_pin_(match_crpr_clk_pin),
++  path_index_map_(default_path_count_,
++                  TagMatchCmpHash(match_crpr_clk_pin, sta),
++                  TagMatchCmpEqual(match_crpr_clk_pin, sta)),
+   paths_(default_path_count_),
+   sta_(sta)
+ {
+@@ -172,6 +190,7 @@ TagGroupBldr::init(Vertex *vertex)
+ {
+   vertex_ = vertex;
+   path_index_map_.clear();
++  sorted_paths_valid_ = false;
+   paths_.clear();
+   has_clk_tag_ = false;
+   has_genclk_src_tag_ = false;
+@@ -182,7 +201,10 @@ TagGroupBldr::init(Vertex *vertex)
+ void
+ TagGroupBldr::reportArrivalEntries() const
+ {
+-  pathIndexMapReport(&path_index_map_, sta_);
++  PathIndexMap path_index_map(TagMatchLess(match_crpr_clk_pin_, sta_));
++  for (auto const &[tag, path_index] : path_index_map_)
++    path_index_map[tag] = path_index;
++  pathIndexMapReport(&path_index_map, sta_);
+ }
+ 
+ Path *
+@@ -203,10 +225,11 @@ TagGroupBldr::tagMatchPath(Tag *tag,
+   // Find matching group tag.
+   // Match is not necessarily equal to original tag because it
+   // must only satisfy tagMatch.
+-  bool exists;
+-  findKeyValue(path_index_map_, tag, path_index, exists);
+-  if (exists)
++  auto itr = path_index_map_.find(tag);
++  if (itr != path_index_map_.end()) {
++    path_index = itr->second;
+     match = &paths_[path_index];
++  }
+   else {
+     match = nullptr;
+     path_index = 0;
+@@ -245,7 +268,8 @@ TagGroupBldr::setMatchPath(Path *match,
+     if (tag_match != tag) {
+       // Replace tag in arrival map.
+       path_index_map_.erase(tag_match);
+-      path_index_map_[tag] = path_index;
++      path_index_map_.emplace(tag, path_index);
++      sorted_paths_valid_ = false;
+     }
+     paths_[path_index].init(vertex_, tag, arrival, prev_path, prev_edge, prev_arc,
+                             sta_);
+@@ -263,7 +287,8 @@ TagGroupBldr::insertPath(Tag *tag,
+ 
+ {
+   size_t path_index = paths_.size();
+-  path_index_map_[tag] = path_index;
++  path_index_map_.emplace(tag, path_index);
++  sorted_paths_valid_ = false;
+   paths_.emplace_back(vertex_, tag, arrival, prev_path, prev_edge, prev_arc, sta_);
+ 
+   if (tag->isClock())
+@@ -287,28 +312,95 @@ TagGroupBldr::insertPath(const Path &path)
+ 
+ TagGroup *
+ TagGroupBldr::makeTagGroup(TagGroupIndex index,
++                           PathIndexMap *path_index_map,
+                            const StaState *sta)
+ {
+-  return new TagGroup(index, makePathIndexMap(sta), has_clk_tag_,
++  return new TagGroup(index, path_index_map, has_clk_tag_,
+                       has_genclk_src_tag_, has_filter_tag_, has_loop_tag_, sta);
+ }
+ 
++BldrPathIndexMap &
++TagGroupBldr::pathIndexMap()
++{
++  sorted_paths_valid_ = false;
++  return path_index_map_;
++}
++
++TagPathIndexSeq
++TagGroupBldr::sortedPaths() const
++{
++  if (!sorted_paths_valid_) {
++    sorted_paths_.assign(path_index_map_.begin(), path_index_map_.end());
++    const TagMatchLess tag_less(match_crpr_clk_pin_, sta_);
++    std::sort(sorted_paths_.begin(), sorted_paths_.end(),
++              [&tag_less](const std::pair<Tag*, size_t> &entry1,
++                          const std::pair<Tag*, size_t> &entry2) {
++                return tag_less(entry1.first, entry2.first);
++              });
++    sorted_paths_valid_ = true;
++  }
++  return sorted_paths_;
++}
++
+ PathIndexMap *
+-TagGroupBldr::makePathIndexMap(const StaState *sta)
++TagGroupBldr::makePathIndexMap(const StaState *sta) const
+ {
+   PathIndexMap *path_index_map = new PathIndexMap(TagMatchLess(true, sta));
++  sortedPaths();
+   size_t path_index = 0;
+-  for (auto const [tag, path_index1] : path_index_map_) {
++  // Tags arrive in map order when match_crpr_clk_pin_, so each insert
++  // appends.
++  for (auto const &[tag, path_index1] : sorted_paths_) {
+     (*path_index_map)[tag] = path_index;
+     path_index++;
+   }
+   return path_index_map;
+ }
+ 
++size_t
++TagGroupBldr::groupHash(const StaState *sta) const
++{
++  size_t hash = 0;
++  for (auto const &[tag, path_index] : path_index_map_)
++    hash += tag->hash(true, sta);
++  return hash;
++}
++
++bool
++TagGroupBldr::matchesGroup(const TagGroup *tag_group) const
++{
++  const PathIndexMap *group_map = tag_group->pathIndexMap();
++  if (group_map->size() != path_index_map_.size())
++    return false;
++  // Tags are unique under the match relation on both sides, so every
++  // group tag having a match is the same as every builder tag having one.
++  for (auto const [group_tag, group_path_index] : *group_map) {
++    if (path_index_map_.find(group_tag) == path_index_map_.end())
++      return false;
++  }
++  return true;
++}
++
+ void
+ TagGroupBldr::copyPaths(TagGroup *tag_group,
+                         Path *paths)
+ {
++  if (match_crpr_clk_pin_) {
++    // Builder lookups match tags the same way the group's map does.
++    bool found_all = true;
++    for (auto const [group_tag, group_path_index] : *tag_group->pathIndexMap()) {
++      auto itr = path_index_map_.find(group_tag);
++      if (itr == path_index_map_.end()) {
++        found_all = false;
++        break;
++      }
++      const Required required = paths[group_path_index].required();
++      paths[group_path_index] = paths_[itr->second];
++      paths[group_path_index].setRequired(required);
++    }
++    if (found_all)
++      return;
++  }
+   for (auto const [tag1, path_index1] : path_index_map_) {
+     size_t path_index2;
+     bool exists2;
+@@ -347,10 +439,67 @@ bool
+ TagGroupEqual::operator()(const TagGroup *tag_group1,
+                           const TagGroup *tag_group2) const
+ {
+-  return tag_group1 == tag_group2
+-      || (tag_group1->hash() == tag_group2->hash()
+-          && pathIndexMapEqual(tag_group1->pathIndexMap(),
+-                               tag_group2->pathIndexMap()));
++  if (tag_group1 == tag_group2)
++    return true;
++  if (tag_group1->hash() != tag_group2->hash())
++    return false;
++  if (tag_group1->probeBldr())
++    return tag_group1->probeBldr()->matchesGroup(tag_group2);
++  if (tag_group2->probeBldr())
++    return tag_group2->probeBldr()->matchesGroup(tag_group1);
++  return pathIndexMapEqual(tag_group1->pathIndexMap(),
++                           tag_group2->pathIndexMap());
++}
++
++////////////////////////////////////////////////////////////////
++
++TagMatchCmpHash::TagMatchCmpHash(bool match_crpr_clk_pin,
++                                 const StaState *sta) :
++  match_crpr_clk_pin_(match_crpr_clk_pin),
++  sta_(sta)
++{
++}
++
++// Hashes exactly the fields Tag::matchCmp compares.
++size_t
++TagMatchCmpHash::operator()(const Tag *tag) const
++{
++  const ClkInfo *clk_info = tag->clkInfo();
++  const ClockEdge *clk_edge = clk_info->clkEdge();
++  size_t hash = hash_init_value;
++  hashIncr(hash, tag->scene()->index());
++  hashIncr(hash, tag->rfIndex());
++  hashIncr(hash, tag->minMaxIndex());
++  hashIncr(hash, clk_edge ? clk_edge->index() + 1 : 0);
++  hashIncr(hash, tag->isClock());
++  hashIncr(hash, clk_info->isGenClkSrcPath());
++  hashIncr(hash, tag->isSegmentStart());
++  if (match_crpr_clk_pin_)
++    hashIncr(hash, clk_info->crprClkVertexId(sta_));
++  // Tag::stateCmp compares states by exception id and state index.
++  const ExceptionStateSet *states = tag->states();
++  if (states && !states->empty()) {
++    hashIncr(hash, states->size());
++    for (const ExceptionState *state : *states) {
++      hashIncr(hash, state->exception()->id());
++      hashIncr(hash, state->index());
++    }
++  }
++  return hash;
++}
++
++TagMatchCmpEqual::TagMatchCmpEqual(bool match_crpr_clk_pin,
++                                   const StaState *sta) :
++  match_crpr_clk_pin_(match_crpr_clk_pin),
++  sta_(sta)
++{
++}
++
++bool
++TagMatchCmpEqual::operator()(const Tag *tag1,
++                             const Tag *tag2) const
++{
++  return Tag::matchCmp(tag1, tag2, match_crpr_clk_pin_, sta_) == 0;
+ }
+ 
+ }  // namespace sta
+diff --git a/search/TagGroup.hh b/search/TagGroup.hh
+index 90fb611a..837e020a 100644
+--- a/search/TagGroup.hh
++++ b/search/TagGroup.hh
+@@ -25,6 +25,8 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ #include "Delay.hh"
+@@ -48,8 +50,12 @@ public:
+            bool has_filter_tag,
+            bool has_loop_tag,
+            const StaState *sta);
+-  // For Search::findTagGroup to probe.
+-  TagGroup(TagGroupBldr *tag_bldr,
++  // For Search::findTagGroup to probe with the builder's tags
++  // (tag_bldr->matchCrprClkPin() only); does not own a path map.
++  TagGroup(const TagGroupBldr *tag_bldr,
++           const StaState *sta);
++  // For Search::findTagGroup to probe; does not own path_index_map.
++  TagGroup(PathIndexMap *path_index_map,
+            const StaState *sta);
+   ~TagGroup();
+   TagGroupIndex index() const { return index_; }
+@@ -69,6 +75,7 @@ public:
+                  bool &exists) const;
+   size_t pathIndex(Tag *tag) const;
+   PathIndexMap *pathIndexMap() const { return path_index_map_; }
++  const TagGroupBldr *probeBldr() const { return probe_bldr_; }
+   bool hasTag(Tag *tag) const;
+   void incrRefCount();
+   void decrRefCount();
+@@ -80,6 +87,8 @@ protected:
+ 
+   // tag -> path index
+   PathIndexMap *path_index_map_;
++  // Builder whose tags a probe group stands for, or null.
++  const TagGroupBldr *probe_bldr_{nullptr};
+   size_t hash_;
+   std::atomic<int> ref_count_;
+   unsigned int index_:tag_group_index_bits;
+@@ -105,6 +114,38 @@ public:
+ 
+ // Incremental tag group used to build tag group and associated
+ // arrivals.
++// Hash consistent with Tag::matchCmp: tags that match have equal hashes.
++class TagMatchCmpHash
++{
++public:
++  TagMatchCmpHash(bool match_crpr_clk_pin,
++                  const StaState *sta);
++  size_t operator()(const Tag *tag) const;
++
++private:
++  bool match_crpr_clk_pin_;
++  const StaState *sta_;
++};
++
++// Equality that is Tag::matchCmp(tag1, tag2) == 0.
++class TagMatchCmpEqual
++{
++public:
++  TagMatchCmpEqual(bool match_crpr_clk_pin,
++                   const StaState *sta);
++  bool operator()(const Tag *tag1,
++                  const Tag *tag2) const;
++
++private:
++  bool match_crpr_clk_pin_;
++  const StaState *sta_;
++};
++
++// Builder tag -> path index, with constant time lookup.
++using BldrPathIndexMap = std::unordered_map<Tag*, size_t,
++                                            TagMatchCmpHash, TagMatchCmpEqual>;
++using TagPathIndexSeq = std::vector<std::pair<Tag*, size_t>>;
++
+ class TagGroupBldr
+ {
+ public:
+@@ -113,8 +154,13 @@ public:
+   void init(Vertex *vertex);
+   bool empty();
+   void reportArrivalEntries() const;
++  // Make a tag group that owns path_index_map (from makePathIndexMap).
+   TagGroup *makeTagGroup(TagGroupIndex index,
++                         PathIndexMap *path_index_map,
+                          const StaState *sta);
++  // Tag -> path index ordered by TagMatchLess, with path indices
++  // numbered in that order; the map of the tag group of these paths.
++  PathIndexMap *makePathIndexMap(const StaState *sta) const;
+   size_t pathCount() const { return path_index_map_.size();; }
+   bool hasClkTag() const { return has_clk_tag_; }
+   bool hasGenClkSrcTag() const { return has_genclk_src_tag_; }
+@@ -143,18 +189,30 @@ public:
+                   Edge *prev_edge,
+                   TimingArc *prev_arc);
+   void insertPath(const Path &path);
+-  PathIndexMap &pathIndexMap() { return path_index_map_; }
++  // Callers may erase entries, so this drops the sortedPaths() cache.
++  BldrPathIndexMap &pathIndexMap();
++  // Tags and their builder path indices ordered by TagMatchLess.
++  TagPathIndexSeq sortedPaths() const;
++  bool matchCrprClkPin() const { return match_crpr_clk_pin_; }
++  // TagGroup::hash() of a group with the builder's tags.
++  size_t groupHash(const StaState *sta) const;
++  // The tag group has a match for every builder tag and no other tags
++  // (requires matchCrprClkPin()).
++  bool matchesGroup(const TagGroup *tag_group) const;
+   void copyPaths(TagGroup *tag_group,
+                  Path *paths);
+ 
+ protected:
+   int tagMatchIndex();
+-  PathIndexMap *makePathIndexMap(const StaState *sta);
+ 
+   Vertex *vertex_{nullptr};
+   int default_path_count_{0};
+-  PathIndexMap path_index_map_;
++  bool match_crpr_clk_pin_;
++  BldrPathIndexMap path_index_map_;
+   std::vector<Path>  paths_;
++  // sortedPaths() of the current entries when sorted_paths_valid_.
++  mutable TagPathIndexSeq sorted_paths_;
++  mutable bool sorted_paths_valid_{false};
+   bool has_clk_tag_{false};
+   bool has_genclk_src_tag_{false};
+   bool has_filter_tag_{false};
+-- 
+2.43.0
+

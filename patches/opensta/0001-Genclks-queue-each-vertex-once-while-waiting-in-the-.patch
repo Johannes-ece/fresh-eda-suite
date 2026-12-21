@@ -1,0 +1,176 @@
+From 702eca1c246bb7059eae5ed862f86c386694255c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 21:04:30 +0000
+Subject: [PATCH 1/6] Genclks: queue each vertex once while waiting in the
+ source path search
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/OpenSTA/tree/claude/speedup-openroad
+
+Since the generated clock searches use std::queue instead of the
+levelized BfsIterator, GenclkSrcArrivalVisitor::visit enqueues every
+fanout after each visit, and nothing keeps a vertex that is already
+waiting from being queued again. Through reconvergent logic the queue
+then holds one entry per path rather than per vertex. On a 38k-instance
+design with one generated clock group the first timing update did not
+finish in 11 minutes (the levelized version took 101 s), all of it in
+Genclks::findSrcArrivals.
+
+The insert queues of findInsertionDelays and deleteGenclkSrcPaths skip
+a vertex that is still waiting. Each visit recomputes the vertex from
+its fanins and every visit queues its fanouts again, so a vertex still
+gets visited after its last fanin change and the arrivals reached are
+the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tk1CG9F35syd1vpVE3CrKg
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ search/Genclks.cc | 16 ++++++++--------
+ search/Genclks.hh | 31 ++++++++++++++++++++++++++++---
+ 2 files changed, 36 insertions(+), 11 deletions(-)
+
+diff --git a/search/Genclks.cc b/search/Genclks.cc
+index db5cd16c..64d1e9a9 100644
+--- a/search/Genclks.cc
++++ b/search/Genclks.cc
+@@ -405,7 +405,7 @@ Genclks::findInsertionDelays(Clock *gclk)
+   debugPrint(debug_, "genclk", 2, "find gen clk {} insertion", gclk->name());
+   GenclkInfo *genclk_info = makeGenclkInfo(gclk);
+   FilterPath *src_filter = genclk_info->srcFilter();
+-  VertexQueue insert_queue;
++  InsertVertexQueue insert_queue;
+   GenClkInsertionSearchPred srch_pred(gclk, genclk_info, this);
+   seedSrcPins(gclk, src_filter, insert_queue, srch_pred);
+   // Propagate arrivals to generated clk root pin.
+@@ -534,7 +534,7 @@ Genclks::makeSrcFilter(Clock *gclk,
+ void
+ Genclks::seedSrcPins(Clock *gclk,
+                      FilterPath *src_filter,
+-                     VertexQueue &insert_queue,
++                     InsertVertexQueue &insert_queue,
+                      SearchPred &srch_pred)
+ {
+   Clock *master_clk = gclk->masterClk();
+@@ -578,7 +578,7 @@ Genclks::enqueueFanin(Vertex *vertex,
+ 
+ void
+ Genclks::enqueueFanout(Vertex *vertex,
+-                       VertexQueue &insert_queue,
++                       InsertVertexQueue &insert_queue,
+                        SearchPred &srch_pred)
+ {
+   graph_->visitFanouts(vertex, &srch_pred,
+@@ -659,7 +659,7 @@ class GenclkSrcArrivalVisitor : public ArrivalVisitor
+ public:
+   GenclkSrcArrivalVisitor(Clock *gclk,
+                           GenclkInfo *genclk_info,
+-                          VertexQueue &insert_queue,
++                          InsertVertexQueue &insert_queue,
+                           const Mode *mode);
+   GenclkSrcArrivalVisitor(const GenclkSrcArrivalVisitor &visitor);
+   VertexVisitor *copy() const override;
+@@ -667,7 +667,7 @@ public:
+ 
+ protected:
+   Clock *gclk_;
+-  VertexQueue &insert_queue_;
++  InsertVertexQueue &insert_queue_;
+   GenclkInfo *genclk_info_;
+   GenClkInsertionSearchPred srch_pred_;
+   const Mode *mode_;
+@@ -677,7 +677,7 @@ protected:
+ 
+ GenclkSrcArrivalVisitor::GenclkSrcArrivalVisitor(Clock *gclk,
+                                                  GenclkInfo *genclk_info,
+-                                                 VertexQueue &insert_queue,
++                                                 InsertVertexQueue &insert_queue,
+                                                  const Mode *mode) :
+   ArrivalVisitor(mode->sta()),
+   gclk_(gclk),
+@@ -725,7 +725,7 @@ GenclkSrcArrivalVisitor::visit(Vertex *vertex)
+ void
+ Genclks::findSrcArrivals(Clock *gclk,
+                          GenclkInfo *genclk_info,
+-                         VertexQueue &insert_queue)
++                         InsertVertexQueue &insert_queue)
+ {
+   GenClkArrivalSearchPred eval_pred(gclk, this);
+   GenclkSrcArrivalVisitor arrival_visitor(gclk, genclk_info, insert_queue, mode_);
+@@ -861,7 +861,7 @@ void
+ Genclks::deleteGenclkSrcPaths(Clock *gclk)
+ {
+   GenclkInfo *genclk_info = genclkInfo(gclk);
+-  VertexQueue insert_queue;
++  InsertVertexQueue insert_queue;
+   GenClkInsertionSearchPred srch_pred(gclk, genclk_info, this);
+   FilterPath *src_filter = genclk_info->srcFilter();
+   seedSrcPins(gclk, src_filter, insert_queue, srch_pred);
+diff --git a/search/Genclks.hh b/search/Genclks.hh
+index a5ec4139..efe91e55 100644
+--- a/search/Genclks.hh
++++ b/search/Genclks.hh
+@@ -27,6 +27,7 @@
+ #include <cstddef>
+ #include <map>
+ #include <queue>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -59,6 +60,30 @@ using GenclkInfoMap = std::map<Clock*, GenclkInfo*>;
+ using GenclkSrcPathMap = std::map<ClockPinPair, std::vector<Path>, ClockPinPairLess>;
+ using VertexGenclkSrcPathsMap = std::map<Vertex*, std::vector<const Path*>, VertexIdLess>;
+ using VertexQueue = std::queue<Vertex*>;
++// FIFO of vertices that holds each vertex at most once at a time; pushing
++// a vertex that is still waiting does nothing. The generated clock source
++// search revisits a vertex whenever a fanin is visited, so a plain queue
++// gets one entry per path through reconvergent fanout.
++class InsertVertexQueue
++{
++public:
++  void push(Vertex *vertex)
++  {
++    if (pending_.insert(vertex).second)
++      queue_.push(vertex);
++  }
++  Vertex *front() const { return queue_.front(); }
++  void pop()
++  {
++    pending_.erase(queue_.front());
++    queue_.pop();
++  }
++  bool empty() const { return queue_.empty(); }
++
++private:
++  std::queue<Vertex*> queue_;
++  std::unordered_set<Vertex*> pending_;
++};
+ 
+ class Genclks : public StaState
+ {
+@@ -114,11 +139,11 @@ private:
+                         const Clock *gclk) const;
+   void seedSrcPins(Clock *gclk,
+                    FilterPath *src_filter,
+-                   VertexQueue &insert_queue,
++                   InsertVertexQueue &insert_queue,
+                    SearchPred &srch_pred);
+   void findSrcArrivals(Clock *gclk,
+                        GenclkInfo *genclk_info,
+-                       VertexQueue &insert_queue);
++                       InsertVertexQueue &insert_queue);
+   FilterPath *makeSrcFilter(Clock *gclk,
+                             Sdc *sdc);
+   void deleteGenClkInfo();
+@@ -135,7 +160,7 @@ private:
+                     VertexQueue &insert_queue,
+                     SearchPred &srch_pred);
+   void enqueueFanout(Vertex *vertex,
+-                     VertexQueue &insert_queue,
++                     InsertVertexQueue &insert_queue,
+                      SearchPred &srch_pred);
+   GenclkInfo *makeGenclkInfo(Clock *gclk);
+   FilterPath *srcFilter(Clock *gclk);
+-- 
+2.43.0
+
