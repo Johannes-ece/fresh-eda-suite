@@ -4,6 +4,7 @@
 {
   lib,
   stdenv,
+  bash,
   makeWrapper,
   python3,
   yosys,
@@ -31,6 +32,13 @@ stdenv.mkDerivation {
   ];
 
   enableParallelBuilding = true;
+
+  # EQY starts its tasks through /usr/bin/env, which neither the Nix sandbox nor a minimal
+  # container has (SymbiYosys gets the same fix in its nixpkgs recipe).
+  postPatch = ''
+    substituteInPlace src/eqy_job.py \
+      --replace-fail '"/usr/bin/env", "bash"' '"${lib.getExe bash}"'
+  '';
 
   postFixup = ''
     wrapProgram $out/bin/eqy --prefix PATH : ${lib.makeBinPath [ sby ]}:${solverPath}
