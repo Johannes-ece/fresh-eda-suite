@@ -4,11 +4,15 @@
 # 20.04 (glibc 2.31) and newer.
 #
 # Usage: bundles/build.sh TOOL SRCDIR OUTDIR NAME [PGO]
-#   TOOL    iverilog | verilator | yosys | magic | netgen | klayout
-#   SRCDIR  the prepared source (bundles/prepare.py)
-#   OUTDIR  where NAME.tar.xz and NAME.tar.xz.sha256 go
+#   TOOL    iverilog | verilator | yosys | magic | netgen | klayout | formal, or with FES_PART=1
+#           a member of the formal bundle: yosys | bitwuzla | boolector | yices | z3 | sv2v
+#   SRCDIR  the prepared source (bundles/prepare.py); for formal the directory holding sby/ and
+#           eqy/
+#   OUTDIR  where NAME.tar.xz and NAME.tar.xz.sha256 go (FES_PART=1: part-TOOL.tar)
 #   NAME    the bundle name, also its top directory
 #   PGO     1 to build Icarus with pgo/build_pgo.sh
+# Environment for formal: FES_PARTS (the folder of the part-*.tar), FES_VERSIONS (tool=describe,
+# comma-separated), FES_SBY_VERSION, FES_EQY_VERSION.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -25,7 +29,8 @@ jobs=$(nproc)
 python=/opt/python/cp312-cp312/bin/python3
 export PATH="/opt/python/cp312-cp312/bin:$PATH"
 # The source is mounted from the runner with another owner; let the tools' git queries work.
-git config --global --add safe.directory '*'
+# (ubuntu:20.04, for sv2v, has no git until build_sv2v installs it.)
+git config --global --add safe.directory '*' 2>/dev/null || true
 
 dnf_install() {
   dnf install -y -q "$@" >/dev/null
@@ -221,9 +226,168 @@ Plugins = qt5/plugins' >"$prefix/lib/qt.conf"
   export FES_RPATH_EXTRA="lib/db_plugins"
 }
 
+# --- The formal bundle: built in parts (one job each), then joined by build_formal. ---
+
+# GMP and MPFR newer than the distribution's (Bitwuzla needs GMP >= 6.3, MPFR >= 4.2.1), static
+# and position-independent, into /usr/local; their pkg-config files go on PKG_CONFIG_PATH.
+install_gmp_mpfr() {
+  local gmp=6.3.0 mpfr=4.2.2
+  local build=/usr/local/src
+  dnf_install m4
+  mkdir -p "$build"
+  curl -fsSL "https://ftp.gnu.org/gnu/gmp/gmp-$gmp.tar.xz" | tar -C "$build" -xJ
+  (cd "$build/gmp-$gmp" && ./configure -q --prefix=/usr/local --enable-cxx --enable-static \
+    --disable-shared --with-pic >/dev/null && make -s -j"$jobs" >/dev/null &&
+    make -s install >/dev/null)
+  curl -fsSL "https://ftp.gnu.org/gnu/mpfr/mpfr-$mpfr.tar.xz" | tar -C "$build" -xJ
+  (cd "$build/mpfr-$mpfr" && ./configure -q --prefix=/usr/local --with-gmp=/usr/local \
+    --enable-static --disable-shared --with-pic >/dev/null && make -s -j"$jobs" >/dev/null &&
+    make -s install >/dev/null)
+  export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+}
+
+build_bitwuzla() {
+  install_gmp_mpfr
+  pip install -q --upgrade meson ninja
+  cd "$src"
+  # Static library, so the binary needs nothing beyond the C and C++ run-time; CaDiCaL and
+  # SymFPU come from the tree's Meson wraps.
+  ./configure.py release --static --prefix "$prefix"
+  meson configure build -Dlibdir=lib
+  meson compile -C build -j "$jobs"
+  meson install -C build
+  bitwuzla_version="$("$prefix/bin/bitwuzla" --version)"
+  echo "bitwuzla --version: $bitwuzla_version"
+}
+
+build_boolector() {
+  # Its configure links the programs statically by default (needs glibc's static libraries).
+  dnf_install gmp-devel glibc-static
+  pip install -q --upgrade cmake
+  cd "$src"
+  # The tree and its setup scripts ask for CMake 3.3; CMake 4 refuses below 3.5 unless told.
+  export CMAKE_POLICY_VERSION_MINIMUM=3.5
+  ./contrib/setup-lingeling.sh
+  ./contrib/setup-btor2tools.sh
+  ./configure.sh --prefix "$prefix" --only-lingeling
+  make -C build -j"$jobs"
+  make -C build install
+  # SymbiYosys replays a btormc counterexample with btorsim (btor2tools), built by the setup
+  # script above but not installed by Boolector.
+  local btorsim
+  btorsim=$(find deps -type f -name btorsim -perm -u+x | head -n 1)
+  test -n "$btorsim"
+  install -m 755 "$btorsim" "$prefix/bin/btorsim"
+}
+
+build_yices() {
+  dnf_install gperf gmp-devel autoconf
+  cd "$src"
+  autoconf
+  ./configure --prefix="$prefix"
+  make -j"$jobs"
+  make install
+}
+
+build_z3() {
+  pip install -q --upgrade cmake ninja
+  cd "$src"
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
+    -DCMAKE_INSTALL_LIBDIR=lib -DZ3_BUILD_LIBZ3_SHARED=OFF -DZ3_BUILD_TEST_EXECUTABLES=OFF \
+    -DZ3_BUILD_PYTHON_BINDINGS=OFF -DZ3_BUILD_DOCUMENTATION=OFF
+  cmake --build build -j"$jobs"
+  cmake --install build
+}
+
+# sv2v (Haskell) builds with Stack in an ubuntu:20.04 container, linked statically, not in
+# manylinux: Stack's GHC binary distributions fit Debian-like systems.
+build_sv2v() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -q >/dev/null
+  apt-get install -y -q curl git make gcc g++ libgmp-dev zlib1g-dev libtinfo-dev xz-utils \
+    netbase >/dev/null
+  curl -fsSL https://get.haskellstack.org/ | sh >/dev/null
+  cd "$src"
+  # The tree's `make`, with the source mounted from the runner under another owner, linked
+  # statically: built dynamically here it needs GLIBC_2.29 (libm), newer than the bundle's 2.28.
+  # With GHC's default gold linker the static libm fails ("relocation refers to local symbol
+  # ... in a discarded section", .note.stapsdt); the BFD linker takes it.
+  stack install --install-ghc --allow-different-user --local-bin-path bin \
+    --ghc-options='-optl-static -optl-pthread -optl-fuse-ld=bfd'
+  if ldd bin/sv2v >/dev/null 2>&1; then
+    echo "sv2v: not a static binary" >&2
+    ldd bin/sv2v >&2
+    return 1
+  fi
+  mkdir -p "$prefix/bin"
+  install -m 755 bin/sv2v "$prefix/bin/sv2v"
+}
+
+# Joins the parts (part-*.tar, each the install tree of one member under $prefix) in $FES_PARTS,
+# adds SymbiYosys and EQY (EQY's plugins built against the joined Yosys) and Click for both,
+# and writes share/fes-formal/VERSIONS.
+build_formal() {
+  local part
+  for part in "$FES_PARTS"/part-*.tar; do
+    tar -C / -xf "$part"
+    echo "joined: $(basename "$part")"
+  done
+  dnf_install make gcc-c++ readline-devel libffi-devel tcl-devel zlib-devel
+  make -C "$src/sby" install PREFIX="$prefix" YOSYS_RELEASE_VERSION="SBY ${FES_SBY_VERSION:-}"
+  make -C "$src/eqy" install PREFIX="$prefix" YOSYS_CONFIG="$prefix/bin/yosys-config" \
+    YOSYS_RELEASE_VERSION="EQY ${FES_EQY_VERSION:-}"
+  cp "$src/sby/COPYING" "$prefix/LICENSE.sby" 2>/dev/null || cp "$src/sby/LICENSE" "$prefix/LICENSE.sby"
+  cp "$src/eqy/COPYING" "$prefix/LICENSE.eqy" 2>/dev/null || cp "$src/eqy/LICENSE" "$prefix/LICENSE.eqy"
+  # SymbiYosys and EQY import click; both put share/yosys/python3 on their module path. Click
+  # 8.1 still runs on Python 3.7 and newer.
+  "$python" -m pip install -q --no-compile --target "$prefix/share/yosys/python3" 'click==8.1.8'
+  # EQY imports click before it adds share/yosys/python3 to its path; a wrapper sets PYTHONPATH.
+  mv "$prefix/bin/eqy" "$prefix/bin/eqy.py"
+  fes_wrapper "$prefix" eqy bin/eqy.py \
+    'PYTHONPATH="$root/share/yosys/python3${PYTHONPATH:+:$PYTHONPATH}"'
+  # Yosys 0.72 has the slang front end built in and no slang.so; scripts written for the plugin
+  # builds (`yosys -m slang`, `plugin -i slang`) stop on the missing file. An empty plugin of
+  # that name lets them run unchanged; read_slang stays the built-in command.
+  mkdir -p /usr/local/src
+  echo '// Empty: read_slang is built into this Yosys.' >/usr/local/src/slang_compat.cc
+  (cd /usr/local/src && "$prefix/bin/yosys-config" --build "$prefix/share/yosys/plugins/slang.so" \
+    slang_compat.cc)
+  mkdir -p "$prefix/share/fes-formal"
+  echo "${FES_VERSIONS:-}" | tr ',' '\n' >"$prefix/share/fes-formal/VERSIONS"
+  cat "$prefix/share/fes-formal/VERSIONS"
+  # Members installed shared libraries into lib/ without a RUNPATH; give every ELF file one, so
+  # that ldd (fes_bundle_libs) resolves them inside the bundle.
+  local file rel
+  while IFS= read -r -d '' file; do
+    fes_is_elf "$file" || continue
+    rel=$(realpath --relative-to="$(dirname "$file")" "$prefix/lib")
+    patchelf --set-rpath "\$ORIGIN/$rel" "$file" 2>/dev/null || true
+  done < <(find "$prefix" -type f -print0)
+  local program
+  for program in "$prefix"/bin/*; do
+    if head -n 1 "$program" | grep -q '^#!.*python'; then
+      sed -i '1s|^#!.*|#!/usr/bin/env python3|' "$program"
+    fi
+  done
+}
+
 rm -rf "$prefix"
 mkdir -p "$prefix"
 "build_$tool"
+# FES_PART=1: one member of a bundle of several tools; keep its raw install tree as
+# OUTDIR/part-TOOL.tar for build_formal, without bundling libraries.
+if [ "${FES_PART:-0}" = 1 ]; then
+  for licence in LICENSE LICENSE.txt LICENSE.md COPYING; do
+    if [ -f "$src/$licence" ]; then
+      cp "$src/$licence" "$prefix/LICENSE.$tool"
+      break
+    fi
+  done
+  mkdir -p "$outdir"
+  tar -C / -cf "$outdir/part-$tool.tar" "${prefix#/}"
+  ls -l "$outdir"
+  exit 0
+fi
 cp "$here/../LICENSE" "$prefix/LICENSE.fresh-eda-suite"
 fes_bundle_libs "$prefix"
 echo "max GLIBC needed: $(fes_max_glibc "$prefix")"

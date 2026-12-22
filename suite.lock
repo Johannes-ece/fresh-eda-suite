@@ -275,6 +275,13 @@ sta_patch_source = "https://github.com/Johannes-ece/OpenSTA/tree/claude/speedup-
 # owns these patches clears them: its version ends in -experimental. Use the baseline build.
 experimental = true
 
+# Bundles of several tools above, built at their locked commits into one relocatable tree
+# (bundles.yml). The formal bundle carries Yosys with SymbiYosys, EQY and the solvers they call,
+# so their versions always fit together. The flake does not read this table.
+
+[bundles.formal]
+tools = ["yosys", "sby", "eqy", "bitwuzla", "boolector", "yices", "z3", "sv2v"]
+
 # Components that come in as git submodules of a tool above, at the commit that tool pins.
 # Informational: the build uses whatever the parent's submodule points to. update-lock.py
 # refreshes these from the parent's tree.
