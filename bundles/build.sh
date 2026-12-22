@@ -291,6 +291,10 @@ build_formal() {
   # SymbiYosys and EQY import click; both put share/yosys/python3 on their module path. Click
   # 8.1 still runs on Python 3.7 and newer.
   "$python" -m pip install -q --no-compile --target "$prefix/share/yosys/python3" 'click==8.1.8'
+  # EQY imports click before it adds share/yosys/python3 to its path; a wrapper sets PYTHONPATH.
+  mv "$prefix/bin/eqy" "$prefix/bin/eqy.py"
+  fes_wrapper "$prefix" eqy bin/eqy.py \
+    'PYTHONPATH="$root/share/yosys/python3${PYTHONPATH:+:$PYTHONPATH}"'
   # Yosys 0.72 has the slang front end built in and no slang.so; scripts written for the plugin
   # builds (`yosys -m slang`, `plugin -i slang`) stop on the missing file. An empty plugin of
   # that name lets them run unchanged; read_slang stays the built-in command.

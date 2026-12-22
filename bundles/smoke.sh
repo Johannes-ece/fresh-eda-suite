@@ -87,9 +87,12 @@ case $tool in
     check slang-compat sh -c "yosys -m slang -q -p 'read_slang counter.sv; prep -top counter' &&
       yosys -q -p 'plugin -i slang; read_slang counter.sv; prep -top counter' && echo loads"
     # Each engine proves the counter's property; with the property planted wrong (count <= 8)
-    # each must find the counterexample (SymbiYosys exits 2 and writes FAIL).
+    # each must find the counterexample (SymbiYosys exits 2 and writes FAIL). The count reaches
+    # 9 only after 10 steps, so the fault's base case gets depth 12 (at depth 4 the smtbmc
+    # engines see only a failed induction step, which is no counterexample).
     mkdir -p "$work/fault"
-    cp "$work"/counter.sv "$work"/counter.sby "$work"/counter_bmc.sby "$work/fault/"
+    cp "$work"/counter.sv "$work"/counter_bmc.sby "$work/fault/"
+    sed 's/^depth 4$/depth 12/' "$work/counter.sby" >"$work/fault/counter.sby"
     sed "s/count <= 4'd9/count <= 4'd8/" "$work/counter_check.sv" >"$work/fault/counter_check.sv"
     for task in yices z3 bitwuzla boolector abc_pdr; do
       check "prove-$task" sby -f counter.sby "$task"
