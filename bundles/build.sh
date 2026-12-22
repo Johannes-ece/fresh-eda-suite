@@ -249,7 +249,7 @@ build_z3() {
   cmake --install build
 }
 
-# sv2v (Haskell) builds with Stack in an ubuntu:20.04 container (glibc 2.31), not in
+# sv2v (Haskell) builds with Stack in an ubuntu:20.04 container, linked statically, not in
 # manylinux: Stack's GHC binary distributions fit Debian-like systems.
 build_sv2v() {
   export DEBIAN_FRONTEND=noninteractive
@@ -258,8 +258,15 @@ build_sv2v() {
     netbase >/dev/null
   curl -fsSL https://get.haskellstack.org/ | sh >/dev/null
   cd "$src"
-  # The tree's `make`, with the source mounted from the runner under another owner.
-  stack install --install-ghc --allow-different-user --local-bin-path bin
+  # The tree's `make`, with the source mounted from the runner under another owner, linked
+  # statically: built dynamically here it needs GLIBC_2.29 (libm), newer than the bundle's 2.28.
+  stack install --install-ghc --allow-different-user --local-bin-path bin \
+    --ghc-options='-optl-static -optl-pthread'
+  if ldd bin/sv2v >/dev/null 2>&1; then
+    echo "sv2v: not a static binary" >&2
+    ldd bin/sv2v >&2
+    return 1
+  fi
   mkdir -p "$prefix/bin"
   install -m 755 bin/sv2v "$prefix/bin/sv2v"
 }

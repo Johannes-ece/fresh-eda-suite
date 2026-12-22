@@ -16,9 +16,18 @@ on:
         description: "formal: build and test only the formal bundle (no release); empty: all"
         required: false
         default: ""
+      parts_run:
+        description: "Only with only=formal: run id whose formal parts are reused (empty: build all)"
+        required: false
+        default: ""
+      rebuild:
+        description: "With parts_run: the parts built again, space-separated (e.g. sv2v)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
+  actions: read
 
 # bash with pipefail: a step that pipes into tee fails when the piped command fails.
 defaults:
@@ -123,7 +132,7 @@ jobs:
           compression-level: 0
 
   # The formal bundle (suite.lock [bundles.formal]): each member built on its own (sv2v in
-  # ubuntu:20.04, glibc 2.31, the rest in manylinux_2_28), then joined with SymbiYosys and EQY
+  # ubuntu:20.04 and linked statically, the rest in manylinux_2_28), then joined with SymbiYosys and EQY
   # into one tree whose libraries are bundled once.
   formal-parts:
     if: ${{ inputs.only == '' || inputs.only == 'formal' }}
@@ -133,15 +142,24 @@ jobs:
       fail-fast: false
       matrix:
         part: [yosys, bitwuzla, boolector, yices, z3, sv2v]
+    # With parts_run (a repair loop, never a release: release needs only == ''), a part not
+    # named in rebuild is taken from that run by the job formal instead of being built.
+    env:
+      BUILD_PART: >-
+        ${{ inputs.parts_run == '' ||
+            contains(format(' {0} ', inputs.rebuild), format(' {0} ', matrix.part)) }}
     steps:
       - uses: actions/checkout@v5
+        if: env.BUILD_PART == 'true'
       - name: Prepare the source
+        if: env.BUILD_PART == 'true'
         id: prep
         run: |
           python3 bundles/prepare.py formal --src unused --github-output "$GITHUB_OUTPUT"
           python3 bundles/prepare.py ${{ matrix.part }} --src src --github-output part.txt
           sed -n 's/^describe=/describe=/p' part.txt >> "$GITHUB_OUTPUT"
       - name: Build ${{ matrix.part }}
+        if: env.BUILD_PART == 'true'
         run: |
           image=quay.io/pypa/manylinux_2_28_x86_64
           if [ "${{ matrix.part }}" = sv2v ]; then image=ubuntu:20.04; fi
@@ -151,6 +169,7 @@ jobs:
             bash bundles/build.sh ${{ matrix.part }} /w/src /w/out ${{ steps.prep.outputs.name }}
           echo "${{ matrix.part }}: $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: env.BUILD_PART == 'true'
         with:
           name: formal-part-${{ matrix.part }}
           path: out/
@@ -163,6 +182,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
+        if: inputs.parts_run != ''
+        with:
+          pattern: formal-part-*
+          path: parts
+          merge-multiple: true
+          run-id: ${{ inputs.parts_run }}
+          github-token: ${{ github.token }}
+      # The parts of this run replace any of the same name taken from parts_run.
+      - uses: actions/download-artifact@v4
+        if: inputs.parts_run == '' || inputs.rebuild != ''
         with:
           pattern: formal-part-*
           path: parts

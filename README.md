@@ -97,7 +97,7 @@ The **formal** bundle (`fes-formal-<Yosys version>-<hash of the member commits>`
 `[bundles.formal]` of `suite.lock` and in its `share/fes-formal/VERSIONS`) holds Yosys,
 SymbiYosys, EQY, Bitwuzla, Boolector (with `btormc`), Yices 2, Z3 and sv2v, built together so
 their versions fit. SymbiYosys and EQY need Python 3.9 or newer and `make` on the host; Click
-comes with the bundle. sv2v is built with Stack in `ubuntu:20.04` (glibc 2.31). Its smoke test
+comes with the bundle. sv2v is built with Stack in `ubuntu:20.04` and linked statically. Its smoke test
 proves a small property with every engine (`smtbmc` with Yices, Z3, Bitwuzla and Boolector,
 `abc pdr`, `btor btormc`), finds a planted wrong property with each, and runs EQY on a correct
 and a planted wrong netlist. **Compatibility file:** Yosys 0.72 has the slang front end built in
