@@ -22,7 +22,10 @@ date = "2026-12-21"
 describe = "v0.72-45-g943f06f6a"
 licence = "ISC"
 recipe = "upstream nix/pkgs/yosys.nix"
-patches = []
+patches = [
+  "0001-Build-the-cell-type-tables-of-fsm_opt-fsm_expand-and.patch",
+  "0002-Find-the-Python-library-of-a-relocated-installation.patch",
+]
 check = false
 flags = []
 

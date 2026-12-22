@@ -55,6 +55,10 @@ case $tool in
     check abc yosys-abc -q version
     check synth yosys -q -p 'read_verilog -sv counter.sv; synth -top counter; tee -o stat.txt stat'
     check slang yosys -q -p 'read_slang counter.sv; synth -top counter; stat'
+    # `yosys -y`, as LibreLane's synthesis steps call it, with the bundle's own Python.
+    check python sh -c 'printf "%s\n" "from pyosys import libyosys as ys" \
+      "d = ys.Design()" "ys.run_pass(\"read_slang counter.sv\", d)" \
+      "ys.run_pass(\"synth -top counter\", d)" "print(\"pyosys ok\")" > py.py && yosys -y py.py'
     ;;
   magic)
     check version magic --version
