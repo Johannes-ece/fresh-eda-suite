@@ -93,6 +93,18 @@ patches. The patched OpenROAD bundle is **experimental, not for production layou
 layout work that owns its patches clears them; use the baseline OpenROAD bundle. The release
 notes and `tumgrid-tool-builds.yaml` (`experimental: true`) say the same.
 
+The **formal** bundle (`fes-formal-<Yosys version>-<hash of the member commits>`, members in
+`[bundles.formal]` of `suite.lock` and in its `share/fes-formal/VERSIONS`) holds Yosys,
+SymbiYosys, EQY, Bitwuzla, Boolector (with `btormc`), Yices 2, Z3 and sv2v, built together so
+their versions fit. SymbiYosys and EQY need Python 3.9 or newer and `make` on the host; Click
+comes with the bundle. sv2v is built with Stack in `ubuntu:20.04` (glibc 2.31). Its smoke test
+proves a small property with every engine (`smtbmc` with Yices, Z3, Bitwuzla and Boolector,
+`abc pdr`, `btor btormc`), finds a planted wrong property with each, and runs EQY on a correct
+and a planted wrong netlist. **Compatibility file:** Yosys 0.72 has the slang front end built in
+and no `slang.so`, so scripts written for the plugin builds (`yosys -m slang`, `plugin -i
+slang`) would stop. The formal bundle carries an **empty** `share/yosys/plugins/slang.so` so
+such scripts run unchanged; it adds nothing, and `read_slang` is always the built-in command.
+
 Before a release, baseline and patched OpenROAD route the same public design, OpenROAD's own
 `gcd_nangate45` flow test, twice each ([`bundles/identity.sh`](bundles/identity.sh)). The
 routed DEF, the final DEF, the detailed-route DRC report and count and the STA report must be
