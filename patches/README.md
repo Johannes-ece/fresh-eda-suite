@@ -89,8 +89,13 @@ module, reads the thread count once, and lets `stat` walk the hierarchy without 
 level's statistics. It is the patch for 0.69 (`contrib/yosys-0.69-celltypes.patch` of
 [Johannes-ece/librelane](https://github.com/Johannes-ece/librelane), branch
 `claude/gallant-euler-wdi9m1`) rebased: in 0.72 `memory_dff` already skips modules without
-an asynchronous read port, and `stat` resolves submodules through the design's twines. No
-public branch; no upstream pull request yet.
+an asynchronous read port, and `stat` resolves submodules through the design's twines.
+
+0002 lets a Yosys with Python support that carries its own Python library (`lib/python3.13`
+beside `bin/`, as the bundle does) find that library after the installation was moved: the
+installation becomes the interpreter's home unless `PYTHONHOME` is set. Without it the
+embedded interpreter looks for a `python3` on PATH and every Yosys command stops at startup
+with "Failed to import encodings module". No public branch; no upstream pull request yet.
 
 ## openroad and opensta
 

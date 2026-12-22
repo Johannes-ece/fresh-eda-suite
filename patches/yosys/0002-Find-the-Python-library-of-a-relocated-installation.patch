@@ -1,0 +1,51 @@
+From 9bce08765bb14edfc66a1029652c7c4c2220c35c Mon Sep 17 00:00:00 2001
+From: fes <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 16:49:42 +0100
+Subject: [PATCH] Find the Python library of a relocated installation
+
+A Yosys built with Python support and installed with its own Python
+library (lib/pythonX.Y beside bin/) takes that installation as the
+interpreter's home, wherever it was moved, unless PYTHONHOME is set.
+Before, the embedded interpreter searched for its library from a
+"python3" on PATH and stopped at startup, for every command, when
+the installation had been moved.
+
+Patch-Branch: none
+Upstream-PR: none
+---
+ kernel/yosys.cc | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/yosys.cc b/kernel/yosys.cc
+index 1b4dac035..fd60ce811 100644
+--- a/kernel/yosys.cc
++++ b/kernel/yosys.cc
+@@ -250,7 +250,24 @@ void yosys_setup()
+ 		PyImport_AppendInittab((char*)"pyosys", PyInit_pyosys);
+ 		// prevent catastrophes
+ 		PyImport_AppendInittab((char*)"libyosys", PyInit_libyosys_dummy);
+-		Py_Initialize();
++		// An installation that carries its own Python library (lib/pythonX.Y beside bin/)
++		// is the interpreter's home wherever it was moved, unless PYTHONHOME says otherwise.
++		// Without this the embedded interpreter looks for its library from a "python3" on
++		// PATH and stops when it finds none.
++		PyConfig config;
++		PyConfig_InitPythonConfig(&config);
++		std::string home = proc_self_dirname() + "..";
++		std::string stdlib = home + "/lib/python" + std::to_string(PY_MAJOR_VERSION) + "." +
++				     std::to_string(PY_MINOR_VERSION);
++		if (getenv("PYTHONHOME") == nullptr && check_directory_exists(stdlib)) {
++			PyStatus status = PyConfig_SetBytesString(&config, &config.home, home.c_str());
++			if (PyStatus_Exception(status))
++				Py_ExitStatusException(status);
++		}
++		PyStatus status = Py_InitializeFromConfig(&config);
++		PyConfig_Clear(&config);
++		if (PyStatus_Exception(status))
++			Py_ExitStatusException(status);
+ 		PyRun_SimpleString("import sys");
+ 		signal(SIGINT, SIG_DFL);
+ 	}
+-- 
+2.43.0
+
