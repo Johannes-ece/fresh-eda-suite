@@ -260,8 +260,10 @@ build_sv2v() {
   cd "$src"
   # The tree's `make`, with the source mounted from the runner under another owner, linked
   # statically: built dynamically here it needs GLIBC_2.29 (libm), newer than the bundle's 2.28.
+  # With GHC's default gold linker the static libm fails ("relocation refers to local symbol
+  # ... in a discarded section", .note.stapsdt); the BFD linker takes it.
   stack install --install-ghc --allow-different-user --local-bin-path bin \
-    --ghc-options='-optl-static -optl-pthread'
+    --ghc-options='-optl-static -optl-pthread -optl-fuse-ld=bfd'
   if ldd bin/sv2v >/dev/null 2>&1; then
     echo "sv2v: not a static binary" >&2
     ldd bin/sv2v >&2
