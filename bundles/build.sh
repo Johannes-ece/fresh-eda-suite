@@ -144,7 +144,8 @@ build_netgen() {
 
 build_klayout() {
   dnf_install qt5-qtbase-devel qt5-qtsvg-devel qt5-qttools-devel qt5-qtxmlpatterns-devel \
-    ruby ruby-devel python3.12-devel libpng-devel libcurl-devel expat-devel zlib-devel
+    ruby ruby-devel rubygem-json python3.12-devel libpng-devel libcurl-devel expat-devel \
+    zlib-devel
   cd "$src"
   # Batch use (DRC, LVS, scripts) needs no Qt binding for scripts and no multimedia.
   ./build.sh -qmake /usr/bin/qmake-qt5 -ruby /usr/bin/ruby -python /usr/bin/python3.12 \
@@ -153,7 +154,9 @@ build_klayout() {
   mkdir -p "$prefix/bin" "$prefix/share"
   # The interpreters' own libraries, so DRC (Ruby) and Python scripts work on any host: every
   # directory of Ruby's load path (rubygems included) goes to lib/rubylib/<n>, and RUBYLIB
-  # lists them in the same order.
+  # lists them in the same order. The load path is read after `require "json"`: JSON's C
+  # extension is a gem on this system, and only an activated gem puts its folders on the path
+  # (without them a deck that requires json stops with "cannot load such file -- json").
   # Python: this build's platlibdir is lib64, so the home needs lib64/python3.12; KLayout
   # replaces PYTHONHOME with its own guess unless KLAYOUT_PYTHONHOME is set.
   mkdir -p "$prefix/lib64"
@@ -166,7 +169,7 @@ build_klayout() {
     rubylib="$rubylib${rubylib:+:}\$root/lib/rubylib/$index"
     echo "ruby load path: $dir -> lib/rubylib/$index"
     index=$((index + 1))
-  done < <(ruby -e 'puts $LOAD_PATH')
+  done < <(ruby -rjson -e 'puts $LOAD_PATH')
   fes_wrapper "$prefix" klayout lib/klayout "RUBYLIB=\"$rubylib\"" \
     'KLAYOUT_PYTHONHOME="$root"' 'QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"'
   mkdir -p "$prefix/lib/qt5/plugins"

@@ -1,4 +1,7 @@
 # fresh-eda-suite bundle smoke test: KLayout's Ruby, a layout and a region operation.
+# The JSON library first: DRC decks (the IHP open PDK's among them) require it.
+require "json"
+raise "json does not round-trip" unless JSON.parse(JSON.generate({ "a" => [1, 2] })) == { "a" => [1, 2] }
 layout = RBA::Layout.new
 top = layout.create_cell("TOP")
 layer = layout.layer(1, 0)
