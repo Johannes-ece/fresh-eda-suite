@@ -139,9 +139,9 @@ simulation: speed-ups, timing check messages, pulse limits, `+notimingchecks` an
 option `-sdf-exact` (the first two were also proposed in
 [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131), closed). It
 replaces the 19 commits of the fork branch `claude/sdf-speed-3`, whose patch "elab: implement
-simple module path conditions as one UDP" gave conditional module paths a wrong delay; its
-commits are not yet on a fork branch, so the patch files are the source (an exception to the
-first rule above). And
+simple module path conditions as one UDP" gave conditional module paths a wrong delay. The
+commits of the new queue are not yet on a fork branch, so the patch files are the source (an
+exception to the first rule above). And
 [`patches/openroad`](patches/openroad), the three detailed-router and DRC commits of the fork
 branch `claude/speedup-master`, which sits on the locked OpenROAD commit, and
 [`patches/opensta`](patches/opensta), the six timing-search commits of the OpenSTA fork branch
