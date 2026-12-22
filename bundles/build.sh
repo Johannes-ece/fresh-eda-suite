@@ -154,9 +154,10 @@ build_klayout() {
   mkdir -p "$prefix/bin" "$prefix/share"
   # The interpreters' own libraries, so DRC (Ruby) and Python scripts work on any host: every
   # directory of Ruby's load path (rubygems included) goes to lib/rubylib/<n>, and RUBYLIB
-  # lists them in the same order. The load path is read after `require "json"`: JSON's C
-  # extension is a gem on this system, and only an activated gem puts its folders on the path
-  # (without them a deck that requires json stops with "cannot load such file -- json").
+  # lists them in the same order. The load path is read after `require "json"`. The folders
+  # are copied with their links followed (-L): on this system json in Ruby's own folders is an
+  # absolute link into the gem rubygem-json, which no other host has (copied as a link, a deck
+  # that requires json stops with "cannot load such file -- json").
   # Python: this build's platlibdir is lib64, so the home needs lib64/python3.12; KLayout
   # replaces PYTHONHOME with its own guess unless KLAYOUT_PYTHONHOME is set.
   mkdir -p "$prefix/lib64"
@@ -165,7 +166,7 @@ build_klayout() {
   while read -r dir; do
     [ -d "$dir" ] || continue
     mkdir -p "$prefix/lib/rubylib"
-    cp -r "$dir" "$prefix/lib/rubylib/$index"
+    cp -rL "$dir" "$prefix/lib/rubylib/$index"
     rubylib="$rubylib${rubylib:+:}\$root/lib/rubylib/$index"
     echo "ruby load path: $dir -> lib/rubylib/$index"
     index=$((index + 1))
