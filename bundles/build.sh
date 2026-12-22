@@ -143,6 +143,9 @@ build_netgen() {
 }
 
 build_klayout() {
+  # Ruby 3.3, not the distribution's default 2.5: DRC decks use Ruby 2.7 and later methods
+  # (open PDK decks call Array#filter_map).
+  dnf -y -q module enable ruby:3.3 >/dev/null
   dnf_install qt5-qtbase-devel qt5-qtsvg-devel qt5-qttools-devel qt5-qtxmlpatterns-devel \
     ruby ruby-devel rubygem-json python3.12-devel libpng-devel libcurl-devel expat-devel \
     zlib-devel
