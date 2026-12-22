@@ -1,0 +1,210 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:07:14 +0000
+Subject: [PATCH] sta: write unconditional IOPATHs before conditional ones
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+A reader that applies the entries in order lets an unconditional IOPATH
+written after the conditional ones overwrite their delays.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/sta/sdf/SdfWriter.cc b/openroad/sta/sdf/SdfWriter.cc
+index 82a081a0792b4c1b8d2534b790ef0bdba8599d2d..816133ed7355106622d5970ef37ed70f03e70572 100644
+--- a/openroad/sta/sdf/SdfWriter.cc
++++ b/openroad/sta/sdf/SdfWriter.cc
+@@ -74,6 +74,11 @@ protected:
+   void writeInstTrailer();
+   void writeIopaths(const Instance *inst,
+                     bool &inst_header);
++  void writeIopath(const Instance *inst,
++                   Pin *from_pin,
++                   Edge *edge,
++                   bool &inst_header,
++                   bool &iopath_header);
+   void writeIopathHeader();
+   void writeIopathTrailer();
+   void writeTimingChecks(const Instance *inst,
+@@ -340,11 +345,15 @@ SdfWriter::writeIopaths(const Instance *inst,
+                         bool &inst_header)
+ {
+   bool iopath_header = false;
++  EdgeSeq cond_edges;
+   InstancePinIterator *pin_iter = network_->pinIterator(inst);
+   while (pin_iter->hasNext()) {
+     Pin *from_pin = pin_iter->next();
+     if (network_->isLoad(from_pin)) {
+       Vertex *from_vertex = graph_->pinLoadVertex(from_pin);      
++      // Emit unconditional IOPATHs before conditional ones so an
++      // unconditional entry does not overwrite conditional delays.
++      cond_edges.clear();
+       VertexOutEdgeIterator edge_iter(from_vertex, graph_);
+       while (edge_iter.hasNext()) {
+         Edge *edge = edge_iter.next();
+@@ -355,32 +364,14 @@ SdfWriter::writeIopaths(const Instance *inst,
+             || role == TimingRole::regSetClr()
+             || role == TimingRole::latchEnToQ()
+             || role == TimingRole::latchDtoQ()) {
+-          Vertex *to_vertex = edge->to(graph_);
+-          Pin *to_pin = to_vertex->pin();
+-          if (!inst_header) {
+-            writeInstHeader(inst);
+-            inst_header = true;
+-          }
+-          if (!iopath_header) {
+-            writeIopathHeader();
+-            iopath_header = true;
+-          }
+-          const std::string &sdf_cond = edge->timingArcSet()->sdfCond();
+-          if (!sdf_cond.empty()) {
+-            sta::print(stream_, "    (COND {}\n", sdf_cond);
+-            sta::print(stream_, " ");
+-          }
+-          std::string from_pin_name = sdfPortName(from_pin);
+-          std::string to_pin_name = sdfPortName(to_pin);
+-          sta::print(stream_, "    (IOPATH {} {} ",
+-                     from_pin_name,
+-                     to_pin_name);
+-          writeArcDelays(edge);
+-          if (!sdf_cond.empty())
+-            sta::print(stream_, ")");
+-          sta::print(stream_, ")\n");
++          if (edge->timingArcSet()->sdfCond().empty())
++            writeIopath(inst, from_pin, edge, inst_header, iopath_header);
++          else
++            cond_edges.push_back(edge);
+         }
+       }
++      for (Edge *edge : cond_edges)
++        writeIopath(inst, from_pin, edge, inst_header, iopath_header);
+     }
+   }
+   delete pin_iter;
+@@ -389,6 +380,39 @@ SdfWriter::writeIopaths(const Instance *inst,
+     writeIopathTrailer();
+ }
+ 
++void
++SdfWriter::writeIopath(const Instance *inst,
++                       Pin *from_pin,
++                       Edge *edge,
++                       bool &inst_header,
++                       bool &iopath_header)
++{
++  Vertex *to_vertex = edge->to(graph_);
++  Pin *to_pin = to_vertex->pin();
++  if (!inst_header) {
++    writeInstHeader(inst);
++    inst_header = true;
++  }
++  if (!iopath_header) {
++    writeIopathHeader();
++    iopath_header = true;
++  }
++  const std::string &sdf_cond = edge->timingArcSet()->sdfCond();
++  if (!sdf_cond.empty()) {
++    sta::print(stream_, "    (COND {}\n", sdf_cond);
++    sta::print(stream_, " ");
++  }
++  std::string from_pin_name = sdfPortName(from_pin);
++  std::string to_pin_name = sdfPortName(to_pin);
++  sta::print(stream_, "    (IOPATH {} {} ",
++             from_pin_name,
++             to_pin_name);
++  writeArcDelays(edge);
++  if (!sdf_cond.empty())
++    sta::print(stream_, ")");
++  sta::print(stream_, ")\n");
++}
++
+ void
+ SdfWriter::writeIopathHeader()
+ {
+diff --git a/openroad/sta/sdf/test/CMakeLists.txt b/openroad/sta/sdf/test/CMakeLists.txt
+index 1b5148aabd45cd54218b6fa1af399e816654bd31..7a92f26acfc67ad190abe60b2af533be5a22e5ea 100644
+--- a/openroad/sta/sdf/test/CMakeLists.txt
++++ b/openroad/sta/sdf/test/CMakeLists.txt
+@@ -9,6 +9,7 @@ sta_module_tests("sdf"
+     read_write
+     reread_cond
+     timing_checks
++    write_cond_order
+     write_interconnect
+ )
+ 
+diff --git a/openroad/sta/sdf/test/sdf_write_cond_order.ok b/openroad/sta/sdf/test/sdf_write_cond_order.ok
+new file mode 100644
+index 0000000000000000000000000000000000000000..59602fcacd006b042bcca15d7325fce91fb2e84f
+--- /dev/null
++++ b/openroad/sta/sdf/test/sdf_write_cond_order.ok
+@@ -0,0 +1,38 @@
++(DELAYFILE
++ (SDFVERSION "3.0")
++ (DESIGN "sdf_write_cond_order")
++ (VENDOR "Parallax")
++ (PROGRAM "STA")
++ (DIVIDER /)
++ (VOLTAGE 1.500::1.500)
++ (PROCESS "1.000::1.000")
++ (TEMPERATURE 25.000::25.000)
++ (TIMESCALE 1ns)
++ (CELL
++  (CELLTYPE "sdf_write_cond_order")
++  (INSTANCE)
++  (DELAY
++   (ABSOLUTE
++    (INTERCONNECT A0 u_mux/A0 (0.000000::0.000000))
++    (INTERCONNECT A1 u_mux/A1 (0.000000::0.000000))
++    (INTERCONNECT S u_mux/S (0.000000::0.000000))
++    (INTERCONNECT u_mux/X X (0.000000::0.000000))
++   )
++  )
++ )
++ (CELL
++  (CELLTYPE "sg13g2_mux2_1")
++  (INSTANCE u_mux)
++  (DELAY
++   (ABSOLUTE
++    (IOPATH A0 X (0.117836::0.117836) (0.134778::0.134778))
++    (IOPATH A1 X (0.118925::0.118925) (0.137415::0.137415))
++    (IOPATH S X (0.145033::0.145033) (0.135462::0.135462))
++    (COND A0 == 1'b1 & A1 == 1'b0
++     (IOPATH S X (0.145033::0.145033) (0.157671::0.157671)))
++    (COND A0 == 1'b0 & A1 == 1'b1
++     (IOPATH S X (0.118619::0.118619) (0.135462::0.135462)))
++   )
++  )
++ )
++)
+diff --git a/openroad/sta/sdf/test/sdf_write_cond_order.tcl b/openroad/sta/sdf/test/sdf_write_cond_order.tcl
+new file mode 100644
+index 0000000000000000000000000000000000000000..744eb226c3710963bb6e74ec1bd32a053838322b
+--- /dev/null
++++ b/openroad/sta/sdf/test/sdf_write_cond_order.tcl
+@@ -0,0 +1,12 @@
++# Test write_sdf emits unconditional IOPATH before conditional IOPATHs.
++source ../../test/helpers.tcl
++read_liberty ../../test/ihp-sg13g2/sg13g2_stdcell_typ_1p50V_25C.lib
++read_verilog sdf_write_cond_order.v
++link_design sdf_write_cond_order
++set_input_transition 0.1 [all_inputs]
++set_load 0.02 [all_outputs]
++set sdf_out [make_result_file sdf_write_cond_order.sdf]
++write_sdf -no_timestamp -no_version -digits 6 $sdf_out
++set fp [open $sdf_out r]
++puts -nonewline [read $fp]
++close $fp
+diff --git a/openroad/sta/sdf/test/sdf_write_cond_order.v b/openroad/sta/sdf/test/sdf_write_cond_order.v
+new file mode 100644
+index 0000000000000000000000000000000000000000..e609034f9eae508de5352ae84daa5f91e98311fb
+--- /dev/null
++++ b/openroad/sta/sdf/test/sdf_write_cond_order.v
+@@ -0,0 +1,7 @@
++module sdf_write_cond_order (A0, A1, S, X);
++  input A0;
++  input A1;
++  input S;
++  output X;
++  sg13g2_mux2_1 u_mux (.A0(A0), .A1(A1), .S(S), .X(X));
++endmodule

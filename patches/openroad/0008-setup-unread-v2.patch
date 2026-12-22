@@ -1,0 +1,445 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:30:13 +0000
+Subject: [PATCH] rsz: update only the required times that setup repair reads
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+After each move repair_timing updated the required times of the whole
+design, and read only a few of them. While the move sequence allows it,
+the required times are left invalid and a slack read updates those of
+the vertex's fanout cone. They are brought up to date when the loop ends.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/rsz/include/rsz/Resizer.hh b/openroad/rsz/include/rsz/Resizer.hh
+index 9c0bc3d..b0021b3 100644
+--- a/openroad/rsz/include/rsz/Resizer.hh
++++ b/openroad/rsz/include/rsz/Resizer.hh
+@@ -1199,6 +1199,16 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
+   // An ECO undo skips the incremental area updates of the undone edits.
+   void recountDesignAreaAfterUndo();
+   void updateParasiticsAndTiming();
++  // While required times are deferred, updateParasiticsAndTiming() with
++  // incremental parasitics, journalEnd() and journalRestore() update only the
++  // arrivals. WNS and TNS still update the endpoints they need. Read the max
++  // slack of a vertex with setupSlack(), not Sta::slack(). Code that reads
++  // Path::required() or Path::slack() directly must first read the slack of
++  // that vertex with setupSlack() or call sta::Sta::findRequireds().
++  void setDeferRequireds(bool defer) { defer_requireds_ = defer; }
++  // Sta::slack(vertex, rf, max), or of both transitions if rf is null. While
++  // required times are deferred it updates only the ones the slack depends on.
++  sta::Slack setupSlack(sta::Vertex* vertex, const sta::RiseFall* rf = nullptr);
+   void invalidateParasitics(sta::Net* net);
+   void addAcceptedLegacyMoveCount(int count);
+   void addRejectedLegacyMoveCount(int count);
+@@ -1294,6 +1304,8 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
+   int removed_buffer_count_ = 0;
+   bool match_cell_footprint_ = false;
+   std::string path_group_;
++  bool defer_requireds_ = false;
++  int setup_slack_count_ = 0;
+ 
+   // Equivalence classes over the link cells, owned by equiv_cell_groups_ (a
+   // deque so the classes keep stable addresses).  No dont_use filtering;
+diff --git a/openroad/rsz/src/RepairTargetCollector.cc b/openroad/rsz/src/RepairTargetCollector.cc
+index 81dfbf6..2f9d2e6 100644
+--- a/openroad/rsz/src/RepairTargetCollector.cc
++++ b/openroad/rsz/src/RepairTargetCollector.cc
+@@ -1285,7 +1285,7 @@ sta::Path* RepairTargetCollector::cachedWorstSlackPath(
+ sta::Slack RepairTargetCollector::endpointSlack(sta::Vertex* endpoint) const
+ {
+   if (!restrictedToPathGroup()) {
+-    return sta_->slack(endpoint, max_);
++    return resizer_->setupSlack(endpoint);
+   }
+   // An endpoint with no path in the group has nothing left to repair.
+   return PathGroupFilter(resizer_)
+diff --git a/openroad/rsz/src/Resizer.cc b/openroad/rsz/src/Resizer.cc
+index 62e9ab3..e685f15 100644
+--- a/openroad/rsz/src/Resizer.cc
++++ b/openroad/rsz/src/Resizer.cc
+@@ -61,6 +61,7 @@
+ #include "odb/geom_boost.h"
+ #include "rsz/PlacementDensityGrid.hh"
+ #include "sta/ArcDelayCalc.hh"
++#include "sta/Bfs.hh"
+ #include "sta/ClkNetwork.hh"
+ #include "sta/Clock.hh"
+ #include "sta/ConcreteLibrary.hh"
+@@ -164,10 +165,28 @@ float inputPinCapacitance(sta::Network* network,
+   return cap;
+ }
+ 
++// Empties the queue of the vertices with invalid required times. Returns the
++// ones with fanout and makes the others invalid again: worst slack updates an
++// endpoint without fanout only while it is invalid, not once it is queued. It
++// evaluates endpoints with fanout without their required times.
++std::vector<sta::Vertex*> takeQueuedRequireds(sta::Search* search)
++{
++  std::vector<sta::Vertex*> with_fanout;
++  search->requiredIterator()->clear([&](sta::Vertex* vertex) {
++    if (vertex->hasFanout()) {
++      with_fanout.push_back(vertex);
++    } else {
++      search->requiredInvalid(vertex);
++    }
++  });
++  return with_fanout;
++}
++
+ // The incremental RC update of the invalid nets, then the required times.
+ // The repair setup profiler times the two steps.
+ void updateIncrementalTiming(est::EstimateParasitics* parasitics,
+-                             sta::dbSta* sta)
++                             sta::dbSta* sta,
++                             const bool defer_requireds)
+ {
+   {
+     const ProfileScope scope("incremental_rc");
+@@ -175,7 +194,18 @@ void updateIncrementalTiming(est::EstimateParasitics* parasitics,
+   }
+ 
+   const ProfileScope scope("incremental_sta");
+-  sta->findRequireds();
++  if (defer_requireds) {
++    // Leaves the required times invalid. Reading a slack, WNS or TNS updates
++    // the ones it needs.
++    sta->updateTiming(/*full=*/false);
++    // An edit can take the fanout away from a queued vertex.
++    sta::Search* search = sta->search();
++    for (sta::Vertex* vertex : takeQueuedRequireds(search)) {
++      search->requiredIterator()->enqueue(vertex);
++    }
++  } else {
++    sta->findRequireds();
++  }
+ }
+ 
+ }  // namespace
+@@ -7099,7 +7129,7 @@ void Resizer::recountDesignAreaAfterUndo()
+ void Resizer::updateParasiticsAndTiming()
+ {
+   if (estimate_parasitics_->isIncrementalParasiticsEnabled()) {
+-    updateIncrementalTiming(estimate_parasitics_, sta_);
++    updateIncrementalTiming(estimate_parasitics_, sta_, defer_requireds_);
+     return;
+   }
+ 
+@@ -7114,6 +7144,120 @@ void Resizer::updateParasiticsAndTiming()
+   sta_->findRequireds();
+ }
+ 
++// Required times depend only on the vertices in the fanout, so updating the
++// invalid ones there, highest level first, gives the vertex the same required
++// times as Search::findRequireds(level). WNS and TNS are not touched here:
++// their history decides ties, so they must be updated only when they are
++// asked for.
++// Returns the number of vertices updated.
++static int findFanoutRequireds(sta::Vertex* vertex, sta::dbSta* sta)
++{
++  sta->updateTiming(/*full=*/false);
++  sta::Search* search = sta->search();
++  if (search->isEndpoint(vertex) && !vertex->hasFanout()) {
++    search->seedRequired(vertex);
++    return 1;
++  }
++
++  const sta::Graph* graph = sta->graph();
++  std::unordered_set<sta::Vertex*> seen{vertex};
++  std::vector<sta::Vertex*> cone{vertex};
++  for (size_t i = 0; i < cone.size(); i++) {
++    sta::VertexOutEdgeIterator edge_iter(cone[i], graph);
++    while (edge_iter.hasNext()) {
++      const sta::Edge* edge = edge_iter.next();
++      const sta::TimingRole* role = edge->role();
++      if (role->isTimingCheck() || role->isLatchDtoQ()
++          || edge->isDisabledLoop()) {
++        continue;
++      }
++      sta::Vertex* fanout = edge->to(graph);
++      if (seen.insert(fanout).second) {
++        cone.push_back(fanout);
++      }
++    }
++  }
++  std::ranges::stable_sort(cone,
++                           [](const sta::Vertex* lhs, const sta::Vertex* rhs) {
++                             return lhs->level() > rhs->level();
++                           });
++
++  // Queue all invalid vertices without visiting any level.
++  search->findRequireds(sta::Graph::vertex_level_max);
++  const std::vector<sta::Vertex*> invalid = takeQueuedRequireds(search);
++
++  // The queue now holds only what the visits below add, which makes removing
++  // from it cheap.
++  sta::BfsBkwdIterator* queue = search->requiredIterator();
++  for (sta::Vertex* invalid_vertex : invalid) {
++    if (seen.contains(invalid_vertex)) {
++      queue->enqueue(invalid_vertex);
++    }
++  }
++  sta::RequiredVisitor visitor(sta);
++  int update_count = 0;
++  for (sta::Vertex* cone_vertex : cone) {
++    if (cone_vertex->hasFanout()) {
++      // A visit queues the fanin if the required times changed.
++      if (queue->inQueue(cone_vertex)) {
++        queue->remove(cone_vertex);
++        visitor.visit(cone_vertex);
++        update_count++;
++      }
++    } else if (cone_vertex->bfsInQueue(sta::BfsIndex::required_invalid)) {
++      search->seedRequired(cone_vertex);
++      update_count++;
++    }
++  }
++  for (sta::Vertex* invalid_vertex : invalid) {
++    if (!seen.contains(invalid_vertex)) {
++      queue->enqueue(invalid_vertex);
++    }
++  }
++  return update_count;
++}
++
++sta::Slack Resizer::setupSlack(sta::Vertex* vertex, const sta::RiseFall* rf)
++{
++  const auto sta_slack = [&]() {
++    return rf != nullptr ? sta_->slack(vertex, rf, max_)
++                         : sta_->slack(vertex, max_);
++  };
++  if (!defer_requireds_) {
++    return sta_slack();
++  }
++
++  const int update_count = findFanoutRequireds(vertex, sta_);
++  sta::Slack slack = sta::MinMax::min()->initValue();
++  sta::VertexPathIterator path_iter(vertex, sta_);
++  while (path_iter.hasNext()) {
++    const sta::Path* path = path_iter.next();
++    if (path->minMax(sta_) == max_
++        && (rf == nullptr || path->transition(sta_) == rf)) {
++      const sta::Slack path_slack = path->slack(sta_);
++      if (sta::delayLess(path_slack, slack, sta_)) {
++        slack = path_slack;
++      }
++    }
++  }
++  if (logger_->debugCheck(RSZ, "defer_requireds", 1)) {
++    // Compare some reads with a full update. It leaves nothing deferred, so
++    // the reads between two checks are the ones that test the deferral.
++    const char* result = "";
++    if (++setup_slack_count_ % 7 == 0) {
++      sta_->findRequireds();
++      result = sta::delayAsFloat(sta_slack()) == sta::delayAsFloat(slack)
++                   ? "same"
++                   : "DIFFERENT";
++    }
++    logger_->report("defer_requireds: {} updated {} {}",
++                    network_->pathName(vertex->pin()),
++                    update_count,
++                    result);
++  }
++  return slack;
++}
++
+ void Resizer::invalidateParasitics(sta::Net* net)
+ {
+   estimate_parasitics_->parasiticsInvalid(net);
+@@ -7152,7 +7296,7 @@ void Resizer::journalEnd()
+   const ProfileScope scope("journal");
+   debugPrint(logger_, RSZ, "journal", 1, "journal end");
+   if (!odb::dbDatabase::ecoEmpty(block_)) {
+-    updateIncrementalTiming(estimate_parasitics_, sta_);
++    updateIncrementalTiming(estimate_parasitics_, sta_, defer_requireds_);
+   }
+   odb::dbDatabase::commitEco(block_);
+   RepairSetupProfiler::journalEnd(false);
+@@ -7196,7 +7340,7 @@ void Resizer::journalRestore()
+                              {.count = std::nullopt, .trace = true});
+   odb::dbDatabase::undoEco(block_);
+   RepairSetupProfiler::journalEnd(true);
+-  updateIncrementalTiming(estimate_parasitics_, sta_);
++  updateIncrementalTiming(estimate_parasitics_, sta_, defer_requireds_);
+ 
+   // ECO undo can change the graph topology seen by later passes.
+   invalidateVertexOrdering();
+@@ -9314,8 +9458,8 @@ bool Resizer::estimateInputSlewImpact(
+                        - old_delay[sta::RiseFall::riseIndex()],
+                    new_delay[sta::RiseFall::fallIndex()]
+                        - old_delay[sta::RiseFall::fallIndex()]);
+-    const float old_slack = sta_->slack(graph_->pinDrvrVertex(pin), max_)
+-                            - params.setup_slack_margin;
++    const float old_slack
++        = setupSlack(graph_->pinDrvrVertex(pin)) - params.setup_slack_margin;
+     const float new_slack
+         = old_slack - delay_diff - delay_adjust - params.setup_slack_margin;
+     if ((accept_if_slack_improves && sta::fuzzyGreater(old_slack, new_slack))
+@@ -9440,8 +9584,7 @@ bool Resizer::estimatedUnbufferSlackOK(const rsz::UnbufferSlackParams& params,
+       continue;
+     }
+ 
+-    const float old_slack
+-        = sta_->slack(graph_->pinLoadVertex(side_input_pin), max_);
++    const float old_slack = setupSlack(graph_->pinLoadVertex(side_input_pin));
+     const float new_slack
+         = old_slack - upstream_delay_delta - params.setup_slack_margin;
+     if (new_slack < 0) {
+diff --git a/openroad/rsz/src/move/CloneGenerator.cc b/openroad/rsz/src/move/CloneGenerator.cc
+index d477a27..8dc0b4f 100644
+--- a/openroad/rsz/src/move/CloneGenerator.cc
++++ b/openroad/rsz/src/move/CloneGenerator.cc
+@@ -114,14 +114,12 @@ std::vector<FanoutSlack> collectFanoutSlacks(Resizer& resizer,
+     return fanout_slacks;
+   }
+ 
+-  const sta::Slack drvr_slack
+-      = resizer.sta()->slack(drvr_vertex, rf, resizer.maxAnalysisMode());
++  const sta::Slack drvr_slack = resizer.setupSlack(drvr_vertex, rf);
+   sta::VertexOutEdgeIterator edge_iter(drvr_vertex, resizer.graph());
+   while (edge_iter.hasNext()) {
+     sta::Edge* edge = edge_iter.next();
+     sta::Vertex* fanout_vertex = edge->to(resizer.graph());
+-    const sta::Slack fanout_slack
+-        = resizer.sta()->slack(fanout_vertex, rf, resizer.maxAnalysisMode());
++    const sta::Slack fanout_slack = resizer.setupSlack(fanout_vertex, rf);
+     fanout_slacks.emplace_back(fanout_vertex, fanout_slack - drvr_slack);
+   }
+ 
+diff --git a/openroad/rsz/src/policy/SetupLastGaspPolicy.cc b/openroad/rsz/src/policy/SetupLastGaspPolicy.cc
+index 900935c..73dbd6c 100644
+--- a/openroad/rsz/src/policy/SetupLastGaspPolicy.cc
++++ b/openroad/rsz/src/policy/SetupLastGaspPolicy.cc
+@@ -56,7 +56,9 @@ void SetupLastGaspPolicy::iterate()
+     if (!initializeLastGaspRepair(last_gasp_state, violating_ends)) {
+       num_viols = last_gasp_state.num_viols;
+     } else {
++      DeferRequiredsScope defer_requireds(*this);
+       runLastGaspLoop(violating_ends, last_gasp_state);
++      defer_requireds.finish();
+       num_viols = last_gasp_state.num_viols;
+       reportPhaseComplete("LAST_GASP", phase_marker);
+     }
+@@ -286,6 +288,8 @@ void SetupLastGaspPolicy::repairLastGaspEndpoint(
+     if (last_gasp_state.end_index == 1
+         && endpoint_state.worst_vertex != nullptr) {
+       endpoint_state.end = endpoint_state.worst_vertex;
++      // The next pass reads the worst path of the new endpoint directly.
++      resizer_.setupSlack(endpoint_state.end);
+       target_collector_->useWorstEndpoint(endpoint_state.end);
+       committer_.setCurrentEndpoint(endpoint_state.end->pin());
+     }
+diff --git a/openroad/rsz/src/policy/SetupLegacyBase.cc b/openroad/rsz/src/policy/SetupLegacyBase.cc
+index 7b919f9..d6220bc 100644
+--- a/openroad/rsz/src/policy/SetupLegacyBase.cc
++++ b/openroad/rsz/src/policy/SetupLegacyBase.cc
+@@ -134,6 +134,51 @@ void SetupLegacyBase::pushMoveIfEnabled(const bool enabled, const MoveType type)
+   }
+ }
+ 
++bool SetupLegacyBase::canDeferRequireds() const
++{
++  // Path group queries, the profiler and the move tracker read the required
++  // times of paths without asking the timer to update them.
++  if (!resizer_.pathGroup().empty() || RepairSetupProfiler::enabled()
++      || committer_.moveTrackerEnabled()) {
++    return false;
++  }
++  // So does buffering. Only the moves checked for it are listed.
++  return std::ranges::all_of(move_sequence_, [](const MoveType type) {
++    switch (type) {
++      case MoveType::kUnbuffer:
++      case MoveType::kVtSwap:
++      case MoveType::kSizeUp:
++      case MoveType::kSizeUpMatch:
++      case MoveType::kSwapPins:
++      case MoveType::kClone:
++        return true;
++      default:
++        return false;
++    }
++  });
++}
++
++SetupLegacyBase::DeferRequiredsScope::DeferRequiredsScope(
++    SetupLegacyBase& policy)
++    : policy_(policy), active_(policy.canDeferRequireds())
++{
++  policy_.resizer_.setDeferRequireds(active_);
++}
++
++SetupLegacyBase::DeferRequiredsScope::~DeferRequiredsScope()
++{
++  policy_.resizer_.setDeferRequireds(false);
++}
++
++void SetupLegacyBase::DeferRequiredsScope::finish()
++{
++  policy_.resizer_.setDeferRequireds(false);
++  if (active_) {
++    const ProfileScope profile("incremental_sta");
++    policy_.sta_->findRequireds();
++  }
++}
++
+ void SetupLegacyBase::logMoveSequence() const
+ {
+   const ProfileScope profile("reporting");
+diff --git a/openroad/rsz/src/policy/SetupLegacyBase.hh b/openroad/rsz/src/policy/SetupLegacyBase.hh
+index 6116d77..8a4379e 100644
+--- a/openroad/rsz/src/policy/SetupLegacyBase.hh
++++ b/openroad/rsz/src/policy/SetupLegacyBase.hh
+@@ -101,10 +101,29 @@ class SetupLegacyBase : public OptimizationPolicy
+   // === Move-sequence configuration =========================================
+   virtual void buildMainMoveSequence(bool log_sequence);
+   virtual void activateMoveSequence(bool log_sequence);
++  // True if the repair loop reads required times only through Sta::slack()
++  // and Resizer::setupSlack(), so passes need not propagate them.
++  bool canDeferRequireds() const;
+   void pushMoveIfEnabled(bool enabled, MoveType type);
+   void logMoveSequence() const;
+   ViolatingEnds collectViolatingEndpoints(float setup_slack_margin) const;
+ 
++  // Defers required times while in scope, if the move sequence allows it.
++  // finish() brings them up to date for the code after the loop.
++  class DeferRequiredsScope
++  {
++   public:
++    explicit DeferRequiredsScope(SetupLegacyBase& policy);
++    ~DeferRequiredsScope();
++    DeferRequiredsScope(const DeferRequiredsScope&) = delete;
++    DeferRequiredsScope& operator=(const DeferRequiredsScope&) = delete;
++    void finish();
++
++   private:
++    SetupLegacyBase& policy_;
++    const bool active_;
++  };
++
+   // === Endpoint journal helpers ============================================
+   bool beginJournaledEndpointSearch(
+       const std::pair<sta::Vertex*, sta::Slack>& end_original_slack,
+diff --git a/openroad/rsz/src/policy/SetupLegacyPolicy.cc b/openroad/rsz/src/policy/SetupLegacyPolicy.cc
+index 7b7c254..04344b5 100644
+--- a/openroad/rsz/src/policy/SetupLegacyPolicy.cc
++++ b/openroad/rsz/src/policy/SetupLegacyPolicy.cc
+@@ -47,7 +47,9 @@ void SetupLegacyPolicy::iterate()
+ 
+   ViolatingEnds violating_ends;
+   if (initializeMainRepair(main_state, violating_ends)) {
++    DeferRequiredsScope defer_requireds(*this);
+     runMainRepairLoop(violating_ends, main_state);
++    defer_requireds.finish();
+   }
+ 
+   committer_.printTrackerPhaseSummary(
+@@ -347,6 +349,8 @@ void SetupLegacyPolicy::repairEndpoint(EndpointRepairState& endpoint_state,
+         && endpoint_state.end != endpoint_state.worst_vertex) {
+       endpoint_state.end = endpoint_state.worst_vertex;
+       endpoint_state.end_slack = endpoint_state.worst_slack;
++      // The next pass reads the worst path of the new endpoint directly.
++      resizer_.setupSlack(endpoint_state.end);
+       target_collector_->useWorstEndpoint(endpoint_state.end);
+       committer_.setCurrentEndpoint(endpoint_state.end->pin());
+     }

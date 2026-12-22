@@ -99,15 +99,55 @@ with "Failed to import encodings module". No public branch; no upstream pull req
 
 ## openroad and opensta
 
-Source: branch `claude/speedup-master` of
-[Johannes-ece/OpenROAD](https://github.com/Johannes-ece/OpenROAD), head `9dbfde61b7e4`, five
-commits on OpenROAD master `c697720943f0` of 21 December 2026 (the locked commit, for baseline
-and patched alike). Its sta-pointer commit points the `openroad/sta` submodule at branch
-`claude/speedup-openroad` of [Johannes-ece/OpenSTA](https://github.com/Johannes-ece/OpenSTA),
-head `8566efd46b5c`, six commits on OpenSTA `480a5f4e7f0c`, the submodule commit of the locked
-OpenROAD. Both branches are linear, without merges. The suite takes the OpenROAD commits as
-`patches/openroad` and the OpenSTA commits as `patches/opensta`, applied inside the submodule;
-the patched trees are the fork heads but for the submodule pointer and the CI workflow.
+The queue of the variant `all13`, in three parts:
+
+1. `patches` 0001 to 0005: the commits of branch `claude/speedup-next` of
+   [Johannes-ece/OpenROAD](https://github.com/Johannes-ece/OpenROAD), head `40f3cb61bdc1`,
+   eight commits on OpenROAD master `c697720943f0` of 21 December 2026 (the locked commit, for
+   baseline and patched alike), linear. Its two sta-pointer commits move the `openroad/sta`
+   submodule to branch `claude/build-sta3` of
+   [Johannes-ece/OpenSTA](https://github.com/Johannes-ece/OpenSTA), head `c0aafa321ba8`, seven
+   commits on OpenSTA `480a5f4e7f0c`, the submodule commit of the locked OpenROAD, linear.
+2. `sta_patches` 0001 to 0007: those seven OpenSTA commits, applied inside the submodule.
+3. `late_patches` 0006 to 0035: 30 plain diffs (no fork branch; the files are the source),
+   applied from the top of the tree after the OpenSTA queue, because seven of them change files
+   of the submodule. 0035 changes only a test.
+
+The patched build stays **experimental**: it is not cleared for production layouts by this
+repository. The late patches, one line each:
+
+| Patch | What it does |
+|---|---|
+| 0006 route-tail3 | drt: drops variants of a tile that an earlier variant made useless, repairs stubborn tiles earlier, keeps the taper of non-default-rule wires read back from the database, reuses pin-access DRC results of pairs that look the same |
+| 0007 skip-unchanged-v3 | sta: does not find required times again where nothing they depend on changed |
+| 0008 setup-unread-v2 | rsz `repair_timing`: defers required times and updates only those a slack read needs |
+| 0009 hold-unread-v2 | rsz: the same for hold repair |
+| 0010 stall | rsz: leaves an endpoint after a number of passes without gain |
+| 0011 threads | sta: a worker team for the breadth-first searches; worst slacks and required-time seeding on all threads |
+| 0012 cone-threads | rsz: updates the required times of a fanout cone on all threads |
+| 0013 cts-levels | cts: counts the levels for `-apply_ndr` through gaters without a tree of their own; visits nets in id order |
+| 0014 cts-half-branch | cts: `-apply_ndr half_branch` |
+| 0015 cts-dont-touch | cts: skips a `dont_touch` net with a warning instead of stopping (ODB-0372) |
+| 0016 setup-target-paths | rsz: keeps the driver pins of a path before a move makes the path invalid |
+| 0017 bulk-slacks | rsz: net slacks without a full timer update per net |
+| 0018 sta-bug-fixes | sta: incremental delays of latches and multi-driver nets, previous paths and clock-group required times after a change |
+| 0019 sta-fanout-paths-threads | sta: the same edges as `Levelize::searchThru` |
+| 0020 sta-sdf-order | sta `write_sdf`: unconditional IOPATH before the conditional ones |
+| 0021 sta-mode-loads | sta: `define_scene` keeps the port and net loads of its mode |
+| 0022 rcx-layer-count | rcx: layer count |
+| 0023 cts-undriven-root | cts: a clock on an undriven net without a port ([#12743](https://github.com/The-OpenROAD-Project/OpenROAD/issues/12743)) |
+| 0024 cts-unreached-sinks | cts: skips sinks the balanced clock does not reach |
+| 0025 dpl-abutting-macro | dpl: moves cells off abutting macros and out of the die margin |
+| 0026 psm-open-strap | psm: a strap nothing connects to |
+| 0027 psm-macro-blockage | psm: a strap across a macro blockage is not a short |
+| 0028 drt-minstep | drt: MINSTEP with NOADJACENTEOL and MINADJACENTLENGTH |
+| 0029 drt-changed-net-rule | drt: writes a wire with the rule it was routed with |
+| 0030 sta-loop-dead-edges | sta: breaks loops at edges that constraints or constants disable |
+| 0031 cts-delay-balance | cts: `-balanced_delay_buffers`, `-separate_only_macros`; `-delay_buffer_derate` takes effect; all off by default |
+| 0032 rsz-clone-dont-touch | rsz: no clone of a gate with an input on a `dont_touch` net (ODB-0373) |
+| 0033 rsz-buffer-dont-touch-loads | rsz: buffering and load splitting leave `dont_touch` loads on the driver (RSZ-3006) |
+| 0034 grt-keep-slacks | grt: keeps the net slacks of the incremental routing until enough routes changed |
+| 0035 grt-maze-test | test only: `TestMaze3D` no longer reads `in_region_`, which 0005 removes |
 
 | Patch | Commit | Upstream PR |
 |---|---|---|
@@ -116,12 +156,17 @@ the patched trees are the fork heads but for the submodule pointer and the CI wo
 | openroad 0003 drt: start the slowest workers of a batch first | `3decbf4f2077` | none |
 | not taken: sta: use the fork branch with the faster timing search | `79218325d6d9` | replaced by `patches/opensta` |
 | not taken: ci: run the regression tests of the modules touched by the speed-ups | `9dbfde61b7e4` | the fork's own CI |
+| openroad 0004 drt: search the maze on compact data | `c67c93e32926` | none |
+| openroad 0005 grt: cheaper maze search for congested designs | `03061c56fbec` | none |
+| not taken: sta: update to the version that looks up matching tags by number | `40f3cb61bdc1` | replaced by `patches/opensta` |
+| openroad 0006 to 0035 (late, listed above) | none | none |
 | opensta 0001 Genclks: queue each vertex once while waiting in the source path search | `702eca1c246b` | none |
 | opensta 0002 Speed up arrival search tag-group building with CRPR | `d7d8819396d9` | none |
 | opensta 0003 Fix CRPR tag-group speed-up for incremental updates | `449c45104481` | none |
 | opensta 0004 Avoid repeated lookups in required search, CRPR pruning and CRPR search | `eafdbefbc667` | none |
 | opensta 0005 TagGroupBldr::copyPaths: copy required times as before | `2e3fe3b0a646` | none |
 | opensta 0006 PathVisitor: evaluate each arc of an edge once per visit | `8566efd46b5c` | none |
+| opensta 0007 search: number the tags that match and look them up by number | `c0aafa321ba8` | none |
 
 The identity check of the bundles workflow ([`bundles/identity.sh`](../bundles/identity.sh))
 routes OpenROAD's `gcd_nangate45` flow test with the baseline and the patched build and requires
@@ -140,3 +185,19 @@ branch: the file is the source.
 
 The reported errors stay the same: on a layout of about 38,000 cells the step that runs
 `drc listall why` took 9:33 instead of 36:54 on 8.3.677, with the same list of errors.
+
+## librelane
+
+Two patches on the LibreLane tag `3.1.0rc2`, not on a head: an exception to the patch policy,
+until the flow moves to a newer LibreLane. Their files are the source.
+
+| Patch | What it does |
+|---|---|
+| 0001 openroad-26q4 | lets LibreLane run the OpenROAD of the locked commit (OpenSTA 3 scenes for the scripts' corners, defaults that changed passed explicitly and printed, detailed routing run once); prints `or26q4: compatibility layer active` in the log of the first OpenROAD step, and does nothing with an OpenROAD whose OpenSTA has no `define_scene` |
+| 0002 dont-touch-blocks | matches `RSZ_DONT_TOUCH_RX` against blocks of names, one name per line, and splits only a block with a match: the same objects in the same order, faster for long expressions |
+
+[`../librelane/librelane_plugin_parallel.py`](../librelane/librelane_plugin_parallel.py) is not
+a patch but a plugin: copied into the project directory, it adds the flow `ParallelClassic`,
+which runs the steps of `Classic` that do not need each other at the same time and commits their
+results in the serial order. Part of LibreLane's `SequentialFlow.run` (Apache License 2.0) is
+repeated in it.

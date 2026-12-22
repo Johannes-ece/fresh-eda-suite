@@ -1,0 +1,797 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:31:48 +0000
+Subject: [PATCH] sta: a worker team for the level-by-level searches
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+An incremental timing update consists mostly of levels with a few
+vertices, which were not worth handing to other threads. The threads of
+one search now stay with it from its first to its last level, so a
+small level is shared cheaply. The worst slacks and the seeding of the
+endpoint required times use all threads too. Sums are taken in a fixed
+order, so the results do not depend on the thread count.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+--- a/openroad/sta/include/sta/Bfs.hh
++++ b/openroad/sta/include/sta/Bfs.hh
+@@ -109,15 +109,6 @@
+                   Level level);
+   void findNext(Level to_level);
+ 
+-  // ---- OpenROAD fork: BFS chunked dispatch (begin) ----
+-  // Dispatch level_vertices to the worker pool in fixed-size chunks so
+-  // idle threads pick up remaining work. Stop-gap until upstream BFS
+-  // rework lands; on merge conflict take upstream and drop this.
+-  void visitLevelChunked(VertexSeq &level_vertices,
+-                         Level level,
+-                         std::vector<VertexVisitor *> &visitors);
+-  // ---- OpenROAD fork: BFS chunked dispatch (end) ----
+-
+   BfsIndex bfs_index_;
+   Level level_min_;
+   Level level_max_;
+--- a/openroad/sta/include/sta/DispatchQueue.hh
++++ b/openroad/sta/include/sta/DispatchQueue.hh
+@@ -76,6 +76,10 @@
+   // Dispatch and move.
+   void dispatch(fp_t&& op);
+   void finishTasks();
++  // Call fn(i) for each i < count on all threads and the calling thread,
++  // and return when they are done. fn must not throw or dispatch tasks.
++  void parallelFor(size_t count,
++                   const std::function<void(size_t)> &fn);
+ 
+   // Deleted operations
+   DispatchQueue(const DispatchQueue& rhs) = delete;
+--- a/openroad/sta/include/sta/Search.hh
++++ b/openroad/sta/include/sta/Search.hh
+@@ -368,6 +368,9 @@
+   void reportArrivals(Vertex *vertex,
+                       bool report_tag_index,
+                       int digits) const;
++  // The worst slack of each path analysis point for each of the vertices,
++  // found with all threads.
++  std::vector<SlackSeq> wnsSlacks(const VertexSeq &vertices);
+   Slack wnsSlack(Vertex *vertex,
+                  PathAPIndex path_ap_index);
+   void levelsChangedBefore();
+@@ -544,6 +547,8 @@
+                              const ClockEdge *clk_edge,
+                              const MinMax *min_max) const;
+   void seedRequireds();
++  // seedRequired each of the endpoints with all threads.
++  void seedRequireds(const VertexSeq &ends);
+   void seedInvalidRequireds();
+   void requiredInvalid1(Vertex *vertex);
+   void requiredsNotCurrent();
+--- a/openroad/sta/search/Bfs.cc
++++ b/openroad/sta/search/Bfs.cc
+@@ -28,6 +28,12 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstddef>
++#include <cstdint>
++#include <exception>
++#include <functional>
++#include <memory>
++#include <utility>
++#include <vector>
+ 
+ #include "Debug.hh"
+ #include "DispatchQueue.hh"
+@@ -42,12 +48,173 @@
+ namespace sta {
+ 
+ namespace {
+-// Chunk size vs. runtime is U-shaped; 8 is the smallest size at the
+-// bottom of the curve. Run levels below two chunks serially rather than
+-// scaling the serial cutoff with thread_count, which serializes narrow
+-// levels (e.g., 16-63 vertices) at high thread counts.
+-constexpr size_t bfs_chunk_size = 8;
+-constexpr size_t bfs_serial_threshold = 2 * bfs_chunk_size;
++
++// ---- OpenROAD fork: BFS worker team (begin) ----
++// The threads of one BfsIterator::visitParallel() call. They stay on the
++// search from its first to its last level, and the calling thread works
++// too, so handing over a level costs little and a level of a few vertices
++// is worth sharing: an incremental timing update consists mostly of those,
++// and one vertex can take 100us and more with many tags.
++class BfsTeam
++{
++public:
++  using VisitFn = std::function<void(VertexVisitor *visitor, Vertex *vertex)>;
++
++  BfsTeam(size_t thread_count,
++          const VertexVisitor *visitor,
++          VisitFn visit_fn) :
++    visitor_(visitor),
++    visitors_(thread_count, nullptr),
++    visit_fn_(std::move(visit_fn))
++  {
++  }
++
++  ~BfsTeam()
++  {
++    for (VertexVisitor *visitor : visitors_)
++      delete visitor;
++  }
++
++  // Helper thread: help until the search ends. The team may be done before
++  // a helper gets here; it then returns without touching anything else.
++  void
++  help(size_t thread)
++  {
++    while (true) {
++      // Read before looking for work so that a level made afterwards is
++      // not slept through.
++      const int epoch = epoch_.load(std::memory_order_acquire);
++      if (stop_.load(std::memory_order_acquire))
++        return;
++      work(thread);
++      // Sleeps, after the short spin of the standard library.
++      epoch_.wait(epoch, std::memory_order_acquire);
++    }
++  }
++
++  // Calling thread: visit all of the vertices.
++  void
++  visitLevel(const VertexSeq &vertices)
++  {
++    vertices_ = vertices.data();
++    done_.store(0, std::memory_order_relaxed);
++    const uint32_t count = vertices.size();
++    level_++;
++    claim_.store(claimState(level_, count), std::memory_order_release);
++    signal();
++    work(0);
++    // Wait for the vertices the helpers claimed.
++    uint32_t done = done_.load(std::memory_order_acquire);
++    while (done != count) {
++      done_.wait(done, std::memory_order_acquire);
++      done = done_.load(std::memory_order_acquire);
++    }
++    rethrow();
++  }
++
++  // Calling thread: visit one vertex without the helpers.
++  void visitOne(Vertex *vertex) { visit_fn_(visitor(0), vertex); }
++
++  // Calling thread, after the last level. Helpers are not waited for: with
++  // nothing left to claim they only read this object, which they co-own.
++  void
++  stop()
++  {
++    stop_.store(true, std::memory_order_release);
++    signal();
++    for (VertexVisitor *&visitor : visitors_) {
++      delete visitor;
++      visitor = nullptr;
++    }
++  }
++
++private:
++  // The level number and the count of its vertices that are not claimed
++  // are one word, so a helper that is late for a level cannot claim a
++  // vertex of it, nor one of the next level by mistake.
++  static uint64_t
++  claimState(uint32_t level,
++             uint32_t remaining)
++  {
++    return (uint64_t{level} << 32) | remaining;
++  }
++
++  void
++  signal()
++  {
++    epoch_.fetch_add(1, std::memory_order_acq_rel);
++    epoch_.notify_all();
++  }
++
++  // Made by the thread that uses it, when it gets its first vertex.
++  VertexVisitor *
++  visitor(size_t thread)
++  {
++    if (visitors_[thread] == nullptr)
++      visitors_[thread] = visitor_->copy();
++    return visitors_[thread];
++  }
++
++  // Claim vertices from the back of the level, like the serial search.
++  void
++  work(size_t thread)
++  {
++    uint64_t state = claim_.load(std::memory_order_acquire);
++    while (true) {
++      const uint32_t remaining = static_cast<uint32_t>(state);
++      if (remaining == 0)
++        return;
++      const uint32_t chunk = std::clamp<uint32_t>(
++          remaining / (4 * visitors_.size()), 1, max_chunk_);
++      if (!claim_.compare_exchange_weak(state, state - chunk,
++                                        std::memory_order_acq_rel,
++                                        std::memory_order_acquire))
++        continue;
++      // vertices_ stays as it is until these are done.
++      try {
++        VertexVisitor *thread_visitor = visitor(thread);
++        for (uint32_t i = remaining; i > remaining - chunk; i--) {
++          Vertex *vertex = vertices_[i - 1];
++          if (vertex)
++            visit_fn_(thread_visitor, vertex);
++        }
++      }
++      catch (...) {
++        LockGuard lock(exception_lock_);
++        if (!exception_)
++          exception_ = std::current_exception();
++      }
++      done_.fetch_add(chunk, std::memory_order_acq_rel);
++      if (thread != 0)
++        done_.notify_one();
++      state = claim_.load(std::memory_order_acquire);
++    }
++  }
++
++  void
++  rethrow()
++  {
++    LockGuard lock(exception_lock_);
++    if (exception_)
++      std::rethrow_exception(std::exchange(exception_, nullptr));
++  }
++
++  static constexpr uint32_t max_chunk_ = 8;
++
++  const VertexVisitor *visitor_;
++  std::vector<VertexVisitor *> visitors_;
++  VisitFn visit_fn_;
++  Vertex *const *vertices_{nullptr};
++  uint32_t level_{0};
++  std::atomic<uint64_t> claim_{0};
++  std::atomic<uint32_t> done_{0};
++  std::atomic<int> epoch_{0};
++  std::atomic<bool> stop_{false};
++  std::mutex exception_lock_;
++  std::exception_ptr exception_;
++};
++// ---- OpenROAD fork: BFS worker team (end) ----
++
+ }  // namespace
+ 
+ BfsIterator::BfsIterator(BfsIndex bfs_index,
+@@ -168,49 +335,61 @@
+ BfsIterator::visitParallel(Level to_level,
+                            VertexVisitor *visitor)
+ {
+-  size_t thread_count = thread_count_;
++  // ---- OpenROAD fork: BFS worker team (begin) ----
++  if (thread_count_ <= 1)
++    return visit(to_level, visitor);
++
++  // The vertices of a level are moved out of the queue while they are
++  // visited, so one enqueued at the same level is visited next, as in visit().
+   int visit_count = 0;
+-  if (!empty()) {
+-    if (thread_count <= 1)
+-      visit_count = visit(to_level, visitor);
++  Level level = first_level_;
++  std::shared_ptr<BfsTeam> team;
++  // Also lets the helpers go when a visitor throws.
++  struct StopTeam
++  {
++    ~StopTeam()
++    {
++      if (team)
++        team->stop();
++    }
++    std::shared_ptr<BfsTeam> &team;
++  } stop_team{team};
++  bool helpers = false;
++  VertexSeq level_vertices;
++  while (levelLessOrEqual(first_level_, last_level_)
++         && levelLessOrEqual(first_level_, to_level)) {
++    level = first_level_;
++    incrLevel(first_level_);
++    if (queue_[level].empty())
++      continue;
++    level_vertices.clear();
++    level_vertices.swap(queue_[level]);
++    if (team == nullptr) {
++      team = std::make_shared<BfsTeam>(
++          thread_count_, visitor,
++          [this, &level](VertexVisitor *thread_visitor, Vertex *vertex) {
++            checkLevel(vertex, level);
++            vertex->setBfsInQueue(bfs_index_, false);
++            thread_visitor->visit(vertex);
++          });
++    }
++    if (level_vertices.size() == 1) {
++      if (level_vertices[0])
++        team->visitOne(level_vertices[0]);
++    }
+     else {
+-      std::vector<VertexVisitor *> visitors;
+-      while (levelLessOrEqual(first_level_, last_level_)
+-             && levelLessOrEqual(first_level_, to_level)) {
+-        VertexSeq &level_vertices = queue_[first_level_];
+-        Level level = first_level_;
+-        incrLevel(first_level_);
+-        if (!level_vertices.empty()) {
+-          size_t vertex_count = level_vertices.size();
+-          if (vertex_count < bfs_serial_threshold) {
+-            for (Vertex *vertex : level_vertices) {
+-              if (vertex) {
+-                checkLevel(vertex, level);
+-                vertex->setBfsInQueue(bfs_index_, false);
+-                visitor->visit(vertex);
+-              }
+-            }
+-          }
+-          else {
+-            if (visitors.empty()) {
+-              visitors.reserve(thread_count);
+-              for (size_t k = 0; k < thread_count; k++) {
+-                visitors.push_back(visitor->copy());
+-              }
+-            }
+-            // ---- OpenROAD fork: BFS chunked dispatch (begin) ----
+-            visitLevelChunked(level_vertices, level, visitors);
+-            // ---- OpenROAD fork: BFS chunked dispatch (end) ----
+-          }
+-          level_vertices.clear();
+-          visit_count += vertex_count;
+-        }
++      // The helpers are called for the first level that can use them.
++      if (!helpers) {
++        for (size_t k = 1; k < thread_count_; k++)
++          dispatch_queue_->dispatch([team, k](size_t) { team->help(k); });
++        helpers = true;
+       }
+-      for (VertexVisitor *visitor : visitors)
+-        delete visitor;
++      team->visitLevel(level_vertices);
+     }
++    visit_count += level_vertices.size();
+   }
+   return visit_count;
++  // ---- OpenROAD fork: BFS worker team (end) ----
+ }
+ 
+ void
+@@ -336,49 +515,6 @@
+   }
+ }
+ 
+-// ---- OpenROAD fork: BFS chunked dispatch (begin) ----
+-void
+-BfsIterator::visitLevelChunked(VertexSeq &level_vertices,
+-                               Level level,
+-                               std::vector<VertexVisitor *> &visitors)
+-{
+-  // Tasks read level_vertices in place and unlocked. This relies on
+-  // visitors never enqueuing at the current level (they only enqueue
+-  // fanout/fanin, which levelize places at a higher/lower level).
+-  // Fan out to min(workers, vertex_count / bfs_chunk_size) tasks so narrow
+-  // levels wake only as many workers as needed while wide levels bound
+-  // queue lock acquisitions to one per worker. Each task claims chunks
+-  // atomically to keep fine-grained load balance across uneven vertices.
+-  size_t vertex_count = level_vertices.size();
+-  size_t num_tasks = std::min(
+-      visitors.size(), std::max<size_t>(1, vertex_count / bfs_chunk_size));
+-  std::atomic<size_t> next_index{0};
+-  BfsIndex bfs_index = bfs_index_;
+-  for (size_t t = 0; t < num_tasks; t++) {
+-    dispatch_queue_->dispatch([this, &level_vertices, vertex_count, level,
+-                               bfs_index, &visitors,
+-                               &next_index](int thread_id) {
+-      VertexVisitor *thread_visitor = visitors[thread_id];
+-      for (size_t from = next_index.fetch_add(bfs_chunk_size,
+-                                              std::memory_order_relaxed);
+-           from < vertex_count;
+-           from = next_index.fetch_add(bfs_chunk_size,
+-                                       std::memory_order_relaxed)) {
+-        size_t to = std::min(from + bfs_chunk_size, vertex_count);
+-        for (size_t i = from; i < to; i++) {
+-          Vertex *vertex = level_vertices[i];
+-          if (vertex) {
+-            checkLevel(vertex, level);
+-            vertex->setBfsInQueue(bfs_index, false);
+-            thread_visitor->visit(vertex);
+-          }
+-        }
+-      }
+-    });
+-  }
+-  dispatch_queue_->finishTasks();
+-}
+-// ---- OpenROAD fork: BFS chunked dispatch (end) ----
+ 
+ ////////////////////////////////////////////////////////////////
+ 
+--- a/openroad/sta/search/Search.cc
++++ b/openroad/sta/search/Search.cc
+@@ -3306,6 +3306,10 @@
+ 
+   LockGuard lock(tag_lock_);
+   Tag *tag = findKey(*tag_set_, &probe);
++  // In an incremental search the tags mostly exist already; remember the
++  // tag so that this thread does not take tag_lock_ for it again.
++  if (tag && tag_cache)
++    tag_cache->insert(tag);
+   if (tag == nullptr) {
+     // Make rise/fall versions of the tag to avoid tag_set lookups when the
+     // only change is the rise/fall edge.
+@@ -3582,12 +3586,28 @@
+ Search::seedRequireds()
+ {
+   ensureDownstreamClkPins();
+-  for (Vertex *vertex : endpoints())
+-    seedRequired(vertex);
++  const VertexSet &ends = endpoints();
++  seedRequireds(VertexSeq(ends.begin(), ends.end()));
+   requireds_seeded_ = true;
+   requireds_exist_ = true;
+ }
+ 
++// The required time of an endpoint depends on arrivals only, so the order
++// of the endpoints does not matter.
++void
++Search::seedRequireds(const VertexSeq &ends)
++{
++  required_iter_->ensureSize();
++  if (thread_count_ == 1 || ends.size() < 2) {
++    for (Vertex *vertex : ends)
++      seedRequired(vertex);
++  }
++  else
++    dispatch_queue_->parallelFor(ends.size(), [&](size_t i) {
++      seedRequired(ends[i]);
++    });
++}
++
+ VertexSet &
+ Search::endpoints()
+ {
+@@ -4296,13 +4316,15 @@
+ void
+ Search::updateInvalidTns()
+ {
+-  size_t path_count = scenePathCount();
+-  for (Vertex *vertex : invalid_tns_) {
++  const VertexSeq vertices(invalid_tns_.begin(), invalid_tns_.end());
++  std::vector<SlackSeq> vertex_slacks = wnsSlacks(vertices);
++  // In the order of invalid_tns_, so that the sums do not depend on the
++  // number of threads.
++  for (size_t i = 0; i < vertices.size(); i++) {
++    Vertex *vertex = vertices[i];
++    SlackSeq &slacks = vertex_slacks[i];
+     // Network edits can change endpointedness since tnsInvalid was called.
+     debugPrint(debug_, "tns", 2, "update tns {}", vertex->to_string(this));
+-    SlackSeq slacks(path_count);
+-    wnsSlacks(vertex, slacks);
+-
+     if (tns_exists_)
+       updateTns(vertex, slacks);
+     if (worst_slacks_)
+@@ -4332,12 +4354,12 @@
+     tns_[i] = 0.0;
+     tns_slacks_[i].clear();
+   }
+-  for (Vertex *vertex : endpoints()) {
+-    // No locking required.
+-    SlackSeq slacks(path_count);
+-    wnsSlacks(vertex, slacks);
++  const VertexSet &ends = endpoints();
++  const VertexSeq vertices(ends.begin(), ends.end());
++  const std::vector<SlackSeq> vertex_slacks = wnsSlacks(vertices);
++  for (size_t v = 0; v < vertices.size(); v++) {
+     for (size_t i = 0; i < path_count; i++)
+-      tnsIncr(vertex, slacks[i], i);
++      tnsIncr(vertices[v], vertex_slacks[v][i], i);
+   }
+   tns_exists_ = true;
+ }
+@@ -4438,22 +4460,26 @@
+   findAllArrivals();
+   // Required times are only needed at endpoints.
+   if (requireds_seeded_) {
+-    invalid_requireds_->eraseIf([this](Vertex *vertex) {
++    VertexSeq ends;
++    invalid_requireds_->eraseIf([this, &ends](Vertex *vertex) {
+       debugPrint(debug_, "search", 2, "tns update required {}",
+                  vertex->to_string(this));
+       if (isEndpoint(vertex)) {
+         vertex->setBfsInQueue(BfsIndex::required_invalid, false);
+-        seedRequired(vertex);
+-        // If the endpoint has fanout it's required time
+-        // depends on downstream checks, so enqueue it to
+-        // force required propagation to it's level if
+-        // the required time is requested later.
+-        if (vertex->hasFanout())
+-          required_iter_->enqueue(vertex);
++        ends.push_back(vertex);
+         return true;
+       }
+       return false;
+     });
++    seedRequireds(ends);
++    // If the endpoint has fanout it's required time
++    // depends on downstream checks, so enqueue it to
++    // force required propagation to it's level if
++    // the required time is requested later.
++    for (Vertex *vertex : ends) {
++      if (vertex->hasFanout())
++        required_iter_->enqueue(vertex);
++    }
+   }
+   else
+     seedRequireds();
+@@ -4510,6 +4536,21 @@
+   }
+ }
+ 
++std::vector<SlackSeq>
++Search::wnsSlacks(const VertexSeq &vertices)
++{
++  std::vector<SlackSeq> slacks(vertices.size(), SlackSeq(scenePathCount()));
++  if (thread_count_ == 1 || vertices.size() < 2) {
++    for (size_t i = 0; i < vertices.size(); i++)
++      wnsSlacks(vertices[i], slacks[i]);
++  }
++  else
++    dispatch_queue_->parallelFor(vertices.size(), [&](size_t i) {
++      wnsSlacks(vertices[i], slacks[i]);
++    });
++  return slacks;
++}
++
+ void
+ Search::wnsSlacks(Vertex *vertex,
+                   // Return values.
+--- a/openroad/sta/search/WorstSlack.cc
++++ b/openroad/sta/search/WorstSlack.cc
+@@ -155,16 +155,23 @@
+   worst_vertex_ = nullptr;
+   worst_slack_ = slack_init_;
+   slack_threshold_ = slack_init_;
+-  for (Vertex *vertex : search_->endpoints()) {
+-    Slack slack = search_->wnsSlack(vertex, path_ap_index);
++  const VertexSet &ends = search_->endpoints();
++  const VertexSeq vertices(ends.begin(), ends.end());
++  const SlackSeq slacks = findSlacks(vertices, path_ap_index);
++  WnsSlackMap queue_slacks;
++  for (size_t i = 0; i < vertices.size(); i++) {
++    Vertex *vertex = vertices[i];
++    const Slack &slack = slacks[i];
+     if (!delayEqual(slack, slack_init_, this)) {
+       if (delayLess(slack, worst_slack_, this))
+         setWorstSlack(vertex, slack);
+-      if (delayLessEqual(slack, slack_threshold_, this))
++      if (delayLessEqual(slack, slack_threshold_, this)) {
+         queue_->insert(vertex);
++        queue_slacks[vertex] = slack;
++      }
+       size_t queue_size = queue_->size();
+       if (queue_size >= max_queue_size_)
+-        sortQueue(path_ap_index);
++        sortQueue(queue_slacks);
+     }
+   }
+   debugPrint(debug_, "wns", 3, "threshold {}",
+@@ -173,7 +180,7 @@
+ }
+ 
+ void
+-WorstSlack::sortQueue(PathAPIndex path_ap_index)
++WorstSlack::sortQueue(const WnsSlackMap &slacks)
+ {
+   if (!queue_->empty()) {
+     debugPrint(debug_, "wns", 3, "sort queue");
+@@ -182,27 +189,27 @@
+     vertices.reserve(queue_->size());
+     for (Vertex *vertex : *queue_)
+       vertices.push_back(vertex);
+-    WnsSlackLess slack_less(path_ap_index, this);
++    WnsSlackLess slack_less(slacks, this);
+     sort(vertices, slack_less);
+ 
+     size_t vertex_count = vertices.size();
+     size_t threshold_index = std::min(min_queue_size_, vertex_count - 1);
+     Vertex *threshold_vertex = vertices[threshold_index];
+-    slack_threshold_ = search_->wnsSlack(threshold_vertex, path_ap_index);
++    slack_threshold_ = slacks.at(threshold_vertex);
+     debugPrint(debug_, "wns", 3, "threshold {}",
+                delayAsString(slack_threshold_, MinMax::max(), this));
+ 
+     // Reinsert vertices with slack < threshold.
+     queue_->clear();
+     for (Vertex *vertex : vertices) {
+-      Slack slack = search_->wnsSlack(vertex, path_ap_index);
++      const Slack &slack = slacks.at(vertex);
+       if (delayGreater(slack, slack_threshold_, this))
+         break;
+       queue_->insert(vertex);
+     }
+     max_queue_size_ = queue_->size() * 2;
+     Vertex *worst_slack_vertex = vertices[0];
+-    Slack worst_slack_slack = search_->wnsSlack(worst_slack_vertex, path_ap_index);
++    Slack worst_slack_slack = slacks.at(worst_slack_vertex);
+     setWorstSlack(worst_slack_vertex, worst_slack_slack);
+   }
+ }
+@@ -214,13 +221,26 @@
+ 
+   worst_vertex_ = nullptr;
+   worst_slack_ = slack_init_;
+-  for (Vertex *vertex : *queue_) {
+-    Slack slack = search_->wnsSlack(vertex, path_ap_index);
+-    if (delayLess(slack, worst_slack_, this))
+-      setWorstSlack(vertex, slack);
++  const VertexSeq vertices(queue_->begin(), queue_->end());
++  const SlackSeq slacks = findSlacks(vertices, path_ap_index);
++  for (size_t i = 0; i < vertices.size(); i++) {
++    if (delayLess(slacks[i], worst_slack_, this))
++      setWorstSlack(vertices[i], slacks[i]);
+   }
+ }
+ 
++SlackSeq
++WorstSlack::findSlacks(const VertexSeq &vertices,
++                       PathAPIndex path_ap_index)
++{
++  const std::vector<SlackSeq> vertex_slacks = search_->wnsSlacks(vertices);
++  SlackSeq slacks;
++  slacks.reserve(vertices.size());
++  for (const SlackSeq &slacks1 : vertex_slacks)
++    slacks.push_back(slacks1[path_ap_index]);
++  return slacks;
++}
++
+ void
+ WorstSlack::checkQueue(PathAPIndex path_ap_index)
+ {
+@@ -230,7 +250,11 @@
+                        this))
+       ends.push_back(end);
+   }
+-  WnsSlackLess slack_less(path_ap_index, this);
++  const SlackSeq slacks = findSlacks(ends, path_ap_index);
++  WnsSlackMap end_slacks;
++  for (size_t i = 0; i < ends.size(); i++)
++    end_slacks[ends[i]] = slacks[i];
++  WnsSlackLess slack_less(end_slacks, this);
+   sort(ends, slack_less);
+ 
+   VertexSet end_set(graph_);
+@@ -296,19 +320,18 @@
+ 
+ ////////////////////////////////////////////////////////////////
+ 
+-WnsSlackLess::WnsSlackLess(PathAPIndex path_ap_index,
++WnsSlackLess::WnsSlackLess(const WnsSlackMap &slacks,
+                            const StaState *sta) :
+-  path_ap_index_(path_ap_index),
+-  search_(sta->search())
++  slacks_(slacks),
++  sta_(sta)
+ {
+ }
+ 
+ bool
+ WnsSlackLess::operator()(Vertex *vertex1,
+-                         Vertex *vertex2)
++                         Vertex *vertex2) const
+ {
+-  return delayLess(search_->wnsSlack(vertex1, path_ap_index_),
+-                   search_->wnsSlack(vertex2, path_ap_index_), search_);
++  return delayLess(slacks_.at(vertex1), slacks_.at(vertex2), sta_);
+ }
+ 
+ }  // namespace sta
+--- a/openroad/sta/search/WorstSlack.hh
++++ b/openroad/sta/search/WorstSlack.hh
+@@ -25,6 +25,7 @@
+ #pragma once
+ 
+ #include <mutex>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "Delay.hh"
+@@ -63,17 +64,19 @@
+   const StaState *sta_;
+ };
+ 
++using WnsSlackMap = std::unordered_map<const Vertex *, Slack>;
++
+ class WnsSlackLess
+ {
+ public:
+-  WnsSlackLess(PathAPIndex path_ap_index,
++  WnsSlackLess(const WnsSlackMap &slacks,
+                const StaState *sta);
+   bool operator()(Vertex *vertex1,
+-                  Vertex *vertex2);
++                  Vertex *vertex2) const;
+ 
+ private:
+-  PathAPIndex path_ap_index_;
+-  Search *search_;
++  const WnsSlackMap &slacks_;
++  const StaState *sta_;
+ };
+ 
+ class WorstSlack : public StaState
+@@ -97,7 +100,11 @@
+   void findWorstInQueue(PathAPIndex path_ap_index);
+   void setWorstSlack(Vertex *vertex,
+                      Slack slack);
+-  void sortQueue(PathAPIndex path_ap_index);
++  // slacks has the slack of every vertex in the queue.
++  void sortQueue(const WnsSlackMap &slacks);
++  // The slacks of vertices at path_ap_index, found with all threads.
++  SlackSeq findSlacks(const VertexSeq &vertices,
++                      PathAPIndex path_ap_index);
+   void checkQueue(PathAPIndex path_ap_index);
+ 
+   Slack slack_init_;
+--- a/openroad/sta/util/DispatchQueue.cc
++++ b/openroad/sta/util/DispatchQueue.cc
+@@ -7,6 +7,9 @@
+ 
+ #include "DispatchQueue.hh"
+ 
++#include <algorithm>
++#include <memory>
++
+ namespace sta {
+ 
+ DispatchQueue::DispatchQueue(size_t thread_count) :
+@@ -43,6 +46,8 @@
+ void
+ DispatchQueue::setThreadCount(size_t thread_count)
+ {
++  // The threads quit without looking at tasks that are still queued.
++  finishTasks();
+   terminateThreads();
+ 
+   threads_.resize(thread_count);
+@@ -90,6 +95,36 @@
+ }
+ 
+ void
++DispatchQueue::parallelFor(size_t count,
++                           const std::function<void(size_t)> &fn)
++{
++  // Owned by the tasks too: one that starts after everything is claimed
++  // only reads next, so it is not waited for.
++  struct Loop
++  {
++    std::atomic<size_t> next{0};
++    std::atomic<size_t> done{0};
++  };
++  auto loop = std::make_shared<Loop>();
++  const std::function<void(size_t)> *fn_ptr = &fn;
++  auto work = [loop, count, fn_ptr]() {
++    size_t i;
++    while ((i = loop->next.fetch_add(1, std::memory_order_relaxed)) < count) {
++      (*fn_ptr)(i);
++      if (loop->done.fetch_add(1, std::memory_order_acq_rel) + 1 == count)
++        loop->done.notify_all();
++    }
++  };
++  const size_t helper_count = std::min(threads_.size(), count) - (count > 0);
++  for (size_t k = 0; k < helper_count; k++)
++    dispatch([work](int) { work(); });
++  work();
++  size_t done;
++  while ((done = loop->done.load(std::memory_order_acquire)) < count)
++    loop->done.wait(done, std::memory_order_acquire);
++}
++
++void
+ DispatchQueue::dispatch_thread_handler(size_t i)
+ {
+   std::unique_lock<std::mutex> lock(lock_);

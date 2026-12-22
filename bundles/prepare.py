@@ -8,8 +8,9 @@ the bundle's name and its members; each member is prepared on its own.
 
 Reads suite.lock, checks out the tool's locked commit (with submodules) into DIR, applies the
 tool's patches in the patched variant (for OpenROAD also its OpenSTA patches, inside the
-submodule), and prints the bundle name and version. The version is the locked describe string
-(or commit) with -fesN for N patches, -staM for M OpenSTA patches, -experimental for a
+submodule, and then its late_patches from the top of the tree), and prints the bundle name and
+version. The version is the locked describe string (or commit) with -fesN for N patches and
+late_patches together, -staM for M OpenSTA patches, -experimental for a
 patched build that suite.lock marks experimental, and -pgo. With
 --github-output it also appends name=, version=, rev= and pgo= lines to that file.
 
@@ -104,6 +105,11 @@ def main() -> int:
     for patch in sta_patches:
         git("apply", "--whitespace=nowarn", str(ROOT / "patches" / "opensta" / patch),
             cwd=src / entry["sta_path"])
+    # Patches that also change the OpenSTA submodule apply after its queue, from the top.
+    late_patches = entry.get("late_patches", []) if args.variant == "patched" else []
+    for patch in late_patches:
+        git("apply", "--whitespace=nowarn", str(ROOT / "patches" / args.tool / patch), cwd=src)
+    patches = patches + late_patches
 
     describe = entry.get("describe", entry["rev"][:9])
     version = version_of(describe)

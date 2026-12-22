@@ -1,0 +1,334 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:17:20 +0000
+Subject: [PATCH] rsz: -stall_passes and -stall_gain for repair_timing
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+Repair can spend many passes on an endpoint that no longer gains slack.
+With -stall_passes N it leaves an endpoint after N passes in a row that
+gained no more than -stall_gain in total; setup repair goes back to the
+best state it saved. Off by default.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/rsz/README.md b/openroad/rsz/README.md
+index 95fa2ae..224533d 100644
+--- a/openroad/rsz/README.md
++++ b/openroad/rsz/README.md
+@@ -255,6 +255,8 @@ repair_timing
+     [-max_passes passes]
+     [-max_iterations iterations]
+     [-max_repairs_per_pass max_repairs_per_pass]
++    [-stall_passes passes]
++    [-stall_gain slack]
+     [-max_utilization util]
+     [-max_buffer_percent buffer_percent]
+     [-match_cell_footprint]
+@@ -292,6 +294,8 @@ repair_timing
+ | `-profile_mode` | Setup repair profiler level: `0` (default) writes nothing. `1` records a lightweight runtime breakdown, counters, and WNS/TNS trajectory. `2` includes mode 1 data and adds pass/batch/move events and OpenDB edits for diagnosing repair decisions; the trace adds I/O overhead. `3` adds per-move analysis. Each `repair_timing -setup` call writes one `run_N` directory under `-profile_dir`. Mode 3 updates parasitics and timing before and after every move to observe it, so its result can differ slightly from mode 0. |
+ | `-profile_dir` | Directory of the profiler output; the default is `repair_setup_profile` under the current directory. |
+ | `-max_repairs_per_pass` | Maximum repairs per pass, default is 1. On the worst paths, the maximum number of repairs is attempted. It gradually decreases until the final violations which only get 1 repair per pass. |
++| `-stall_passes` | Stop working on an endpoint once this many passes in a row gained no more slack than `-stall_gain` in total. The `LEGACY` setup phase then goes back to the best state it saved for the endpoint. Hold repair visits an endpoint once per pass over the violations. The default is off. |
++| `-stall_gain` | Slack, in library time units, that the passes of `-stall_passes` have to gain. The default is `0`. |
+ | `-max_utilization` | Defines the percentage of core area used. |
+ | `-max_iterations` | Defines the maximum number of iterations executed when repairing setup and hold violations. The default is `-1`, which disables the limit of iterations. |
+ | `-max_buffer_percent` | Specify a maximum number of buffers to insert to repair hold violations as a percentage of the number of instances in the design. The default value is `20`, and the allowed values are integers `[0, 100]`. |
+diff --git a/openroad/rsz/include/rsz/Resizer.hh b/openroad/rsz/include/rsz/Resizer.hh
+index 2c9224a..c5583e2 100644
+--- a/openroad/rsz/include/rsz/Resizer.hh
++++ b/openroad/rsz/include/rsz/Resizer.hh
+@@ -1206,6 +1206,16 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
+   // Path::required() or Path::slack() directly must first read the slack of
+   // that vertex with setupSlack() or call sta::Sta::findRequireds().
+   void setDeferRequireds(bool defer) { defer_requireds_ = defer; }
++
++  // Repair leaves an endpoint once this many passes in a row gained no more
++  // slack than gain in total.  Zero passes turns the limit off.
++  void setStallLimit(int passes, float gain)
++  {
++    stall_passes_ = passes;
++    stall_gain_ = gain;
++  }
++  int stallPasses() const { return stall_passes_; }
++  float stallGain() const { return stall_gain_; }
+   // Sta::slack(vertex, rf, max), or of both transitions if rf is null. While
+   // required times are deferred it updates only the ones the slack depends on.
+   sta::Slack setupSlack(sta::Vertex* vertex, const sta::RiseFall* rf = nullptr);
+@@ -1311,6 +1321,8 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
+   bool match_cell_footprint_ = false;
+   std::string path_group_;
+   bool defer_requireds_ = false;
++  int stall_passes_ = 0;
++  float stall_gain_ = 0.0;
+   int setup_slack_count_ = 0;
+ 
+   // Equivalence classes over the link cells, owned by equiv_cell_groups_ (a
+diff --git a/openroad/rsz/src/RepairHold.cc b/openroad/rsz/src/RepairHold.cc
+index 1af3f75..cc13b35 100644
+--- a/openroad/rsz/src/RepairHold.cc
++++ b/openroad/rsz/src/RepairHold.cc
+@@ -417,6 +417,7 @@ bool RepairHold::repairHold(sta::VertexSeq& ends,
+   findHoldViolations(ends, hold_margin, worst_slack, hold_failures);
+   inserted_buffer_count_ = 0;
+   resize_count_ = 0;
++  stall_states_.clear();
+   print_interval_ = printInterval(search_->endpoints().size());
+   if (!hold_failures.empty()) {
+     logger_->info(RSZ,
+@@ -576,11 +577,13 @@ void RepairHold::repairHoldPass(sta::VertexSeq& hold_failures,
+       printProgress(pass, false, false);
+     }
+ 
+-    repairEndHold(end_vertex,
+-                  buffer_cell,
+-                  setup_margin,
+-                  hold_margin,
+-                  allow_setup_violations);
++    if (!endpointStalled(end_vertex, end_slacks.at(end_vertex))) {
++      repairEndHold(end_vertex,
++                    buffer_cell,
++                    setup_margin,
++                    hold_margin,
++                    allow_setup_violations);
++    }
+     pass++;
+     if (inserted_buffer_count_ > max_buffer_count) {
+       break;
+@@ -601,6 +604,29 @@ class RepairHoldPredicate : public sta::SearchPred1
+   }
+ };
+ 
++bool RepairHold::endpointStalled(sta::Vertex* end_vertex,
++                                 const sta::Slack slack)
++{
++  if (resizer_->stallPasses() <= 0) {
++    return false;
++  }
++
++  const auto [entry, first_visit]
++      = stall_states_.try_emplace(end_vertex, StallState{.slack = slack});
++  StallState& state = entry->second;
++  if (first_visit) {
++    return false;
++  }
++  if (sta::fuzzyGreater(slack, state.slack + resizer_->stallGain())) {
++    state = {.slack = slack};
++    return false;
++  }
++  if (state.visits < resizer_->stallPasses()) {
++    ++state.visits;
++  }
++  return state.visits >= resizer_->stallPasses();
++}
++
+ bool RepairHold::isClockTreeDriver(const sta::Pin* drvr_pin)
+ {
+   if (!sta_->isClock(drvr_pin, sta_->cmdMode())) {
+diff --git a/openroad/rsz/src/RepairHold.hh b/openroad/rsz/src/RepairHold.hh
+index c481d17..190d23a 100644
+--- a/openroad/rsz/src/RepairHold.hh
++++ b/openroad/rsz/src/RepairHold.hh
+@@ -5,6 +5,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <unordered_map>
+ #include <unordered_set>
+ 
+ #include "db_sta/dbNetwork.hh"
+@@ -105,6 +106,8 @@ class RepairHold : public sta::dbStaState
+   // clock network and (transitively) drives a clock sink.  Hold buffers
+   // must not be inserted on such nets: that would change clock latency.
+   bool isClockTreeDriver(const sta::Pin* drvr_pin);
++  // True if the last visits to the endpoint reached the stall limit.
++  bool endpointStalled(sta::Vertex* end_vertex, sta::Slack slack);
+   void findClockTreePins();
+   void repairEndHold(sta::Vertex* end_vertex,
+                      sta::LibertyCell* buffer_cell,
+@@ -145,6 +148,14 @@ class RepairHold : public sta::dbStaState
+   bool defer_requireds_ = false;
+   // The vertices whose required times are current since the last change.
+   std::unordered_set<sta::Vertex*> current_requireds_;
++  // The hold slack of an endpoint at its last visit that gained more than the
++  // stall limit asks for, and the visits since then.
++  struct StallState
++  {
++    sta::Slack slack{0.0};
++    int visits{0};
++  };
++  std::unordered_map<sta::Vertex*, StallState> stall_states_;
+   int64_t slack_read_count_ = 0;
+ 
+   int resize_count_ = 0;
+diff --git a/openroad/rsz/src/Resizer.i b/openroad/rsz/src/Resizer.i
+index 3952855..090543d 100644
+--- a/openroad/rsz/src/Resizer.i
++++ b/openroad/rsz/src/Resizer.i
+@@ -423,6 +423,12 @@ report_swappable_pins_cmd()
+   resizer->reportSwappablePins();
+ }
+ 
++void
++set_stall_limit(int passes, double gain)
++{
++  getResizer()->setStallLimit(passes, gain);
++}
++
+ bool
+ repair_hold(double setup_margin,
+             double hold_margin,
+diff --git a/openroad/rsz/src/Resizer.tcl b/openroad/rsz/src/Resizer.tcl
+index 4af0574..813f763 100644
+--- a/openroad/rsz/src/Resizer.tcl
++++ b/openroad/rsz/src/Resizer.tcl
+@@ -290,6 +290,8 @@ sta::define_cmd_args "repair_timing" {[-setup] [-hold] [-repair_power]\
+                                         [-max_utilization util] \
+                                         [-match_cell_footprint] \
+                                         [-max_repairs_per_pass max_repairs_per_pass]\
++                                        [-stall_passes passes]\
++                                        [-stall_gain slack]\
+                                         [-verbose]}
+ 
+ proc repair_timing { args } {
+@@ -300,7 +302,8 @@ proc repair_timing { args } {
+     keys {-setup_margin -hold_margin -slack_margin -vt_budget \
+             -libraries -max_utilization -max_buffer_percent -sequence \
+             -phases -policy -policies -path_group -effort -profile_mode -profile_dir \
+-            -recover_power -repair_tns -max_passes -max_iterations -max_repairs_per_pass} \
++            -recover_power -repair_tns -max_passes -max_iterations -max_repairs_per_pass \
++            -stall_passes -stall_gain} \
+     flags {-setup -hold -repair_power -allow_setup_violations -skip_pin_swap -skip_gate_cloning \
+              -skip_size_down -skip_buffering -skip_buffer_removal -skip_buffer_to_inverters \
+              -skip_last_gasp -skip_vt_swap -skip_crit_vt_swap -skip_crpr \
+@@ -444,6 +447,13 @@ proc repair_timing { args } {
+ 
+   set match_cell_footprint [info exists flags(-match_cell_footprint)]
+ 
++  set stall_passes 0
++  if { [info exists keys(-stall_passes)] } {
++    set stall_passes $keys(-stall_passes)
++    sta::check_positive_integer "-stall_passes" $stall_passes
++  }
++  set stall_gain [rsz::parse_time_margin_arg "-stall_gain" keys]
++
+   set max_repairs_per_pass 1
+   if { [info exists keys(-max_repairs_per_pass)] } {
+     set max_repairs_per_pass $keys(-max_repairs_per_pass)
+@@ -469,6 +479,7 @@ proc repair_timing { args } {
+     # Restore the command-entry CRPR setting after setup and hold repair.
+     set entry_crpr_enabled [sta::crpr_enabled]
+     set repair_crpr_enabled [expr { $entry_crpr_enabled && !$skip_crpr }]
++    rsz::set_stall_limit $stall_passes $stall_gain
+     try {
+       if { $setup } {
+         if { $skip_crpr } {
+@@ -500,6 +511,7 @@ proc repair_timing { args } {
+           $vt_budget_cells $vt_budget_groups $vt_budget_percents $verbose
+       }
+     } finally {
++      rsz::set_stall_limit 0 0.0
+       if { [sta::crpr_enabled] != $entry_crpr_enabled } {
+         sta::set_crpr_enabled $entry_crpr_enabled
+       }
+diff --git a/openroad/rsz/src/policy/SetupLegacyBase.hh b/openroad/rsz/src/policy/SetupLegacyBase.hh
+index 8a4379e..aaf352c 100644
+--- a/openroad/rsz/src/policy/SetupLegacyBase.hh
++++ b/openroad/rsz/src/policy/SetupLegacyBase.hh
+@@ -87,6 +87,11 @@ class SetupLegacyBase : public OptimizationPolicy
+     sta::Slack prev_worst_slack{0.0};
+     int pass{1};
+     int decreasing_slack_passes{0};
++    // Slacks at the last pass that gained more than the stall limit asks for,
++    // and the passes since then.
++    sta::Slack stall_end_slack{0.0};
++    sta::Slack stall_worst_slack{0.0};
++    int stalled_passes{0};
+     bool journal_open{false};
+     bool force_single_repair{false};
+   };
+diff --git a/openroad/rsz/src/policy/SetupLegacyPolicy.cc b/openroad/rsz/src/policy/SetupLegacyPolicy.cc
+index 04344b5..feef4f9 100644
+--- a/openroad/rsz/src/policy/SetupLegacyPolicy.cc
++++ b/openroad/rsz/src/policy/SetupLegacyPolicy.cc
+@@ -136,6 +136,9 @@ bool SetupLegacyPolicy::beginEndpointRepair(
+ 
+   endpoint_state.prev_end_slack = endpoint_state.end_slack;
+   endpoint_state.prev_worst_slack = endpoint_state.worst_slack;
++  endpoint_state.stall_end_slack = endpoint_state.end_slack;
++  endpoint_state.stall_worst_slack = endpoint_state.worst_slack;
++  endpoint_state.stalled_passes = 0;
+   return true;
+ }
+ 
+@@ -332,6 +335,26 @@ void SetupLegacyPolicy::repairEndpoint(EndpointRepairState& endpoint_state,
+                  decreasing_slack_max_passes_);
+     }
+ 
++    if (endpointStalled(endpoint_state, better)
++        && sta::fuzzyLess(endpoint_state.end_slack, setup_slack_margin)) {
++      RepairSetupProfiler::stop("stall_limit");
++      debugPrint(
++          logger_,
++          RSZ,
++          "repair_setup",
++          2,
++          "{}{} Phase: Endpoint {} stalled for {} passes; restoring best "
++          "slack; endpoint slack = {}, WNS = {}",
++          phaseName(),
++          main_state.phase_marker,
++          network_->pathName(endpoint_state.end->pin()),
++          endpoint_state.stalled_passes,
++          delayAsString(endpoint_state.prev_end_slack, kDelayDigits, sta_),
++          delayAsString(endpoint_state.prev_worst_slack, kDelayDigits, sta_));
++      restoreEndpointState(endpoint_state);
++      break;
++    }
++
+     // Global guards stop searching and let post-loop cleanup finalize the
+     // endpoint journal.
+     if (resizer_.overMaxArea()) {
+@@ -434,6 +457,29 @@ void SetupLegacyPolicy::runMainRepairLoop(const ViolatingEnds& violating_ends,
+   reportPhaseComplete(phaseName(), main_state.phase_marker);
+ }
+ 
++bool SetupLegacyPolicy::endpointStalled(EndpointRepairState& endpoint_state,
++                                        const bool better) const
++{
++  if (resizer_.stallPasses() <= 0) {
++    return false;
++  }
++
++  const float gain = resizer_.stallGain();
++  if (better
++      && (sta::fuzzyGreater(endpoint_state.worst_slack,
++                            endpoint_state.stall_worst_slack + gain)
++          || sta::fuzzyGreater(endpoint_state.end_slack,
++                               endpoint_state.stall_end_slack + gain))) {
++    endpoint_state.stall_end_slack = endpoint_state.end_slack;
++    endpoint_state.stall_worst_slack = endpoint_state.worst_slack;
++    endpoint_state.stalled_passes = 0;
++    return false;
++  }
++
++  ++endpoint_state.stalled_passes;
++  return endpoint_state.stalled_passes >= resizer_.stallPasses();
++}
++
+ bool SetupLegacyPolicy::pathImproved(const sta::Slack end_slack,
+                                      const sta::Slack worst_slack,
+                                      const sta::Slack prev_end_slack,
+diff --git a/openroad/rsz/src/policy/SetupLegacyPolicy.hh b/openroad/rsz/src/policy/SetupLegacyPolicy.hh
+index 1d47ea6..10d90f7 100644
+--- a/openroad/rsz/src/policy/SetupLegacyPolicy.hh
++++ b/openroad/rsz/src/policy/SetupLegacyPolicy.hh
+@@ -56,6 +56,9 @@ class SetupLegacyPolicy : public SetupLegacyBase
+   {
+     return "LEGACY Phase Endpoint Profiler";
+   }
++  // Counts the pass against the stall limit of the resizer.  True if the
++  // endpoint has reached it.
++  bool endpointStalled(EndpointRepairState& endpoint_state, bool better) const;
+   bool pathImproved(sta::Slack end_slack,
+                     sta::Slack worst_slack,
+                     sta::Slack prev_end_slack,

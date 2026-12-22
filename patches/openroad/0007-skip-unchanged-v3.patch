@@ -1,0 +1,606 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 06:27:28 +0000
+Subject: [PATCH] sta: keep required times where nothing they depend on changed
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+An incremental timing update finds the required times of every vertex
+in the fanin of a change again. A vertex now remembers whether the tags,
+edges, delays and fanout required times that its required times come
+from changed since they were found; if not, it keeps them, bit for bit.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/sta/graph/Graph.cc b/openroad/sta/graph/Graph.cc
+index 235d4348..beb63954 100644
+--- a/openroad/sta/graph/Graph.cc
++++ b/openroad/sta/graph/Graph.cc
+@@ -25,6 +25,7 @@
+ #include "Graph.hh"
+ 
+ #include <atomic>
++#include <bit>
+ #include <cstdint>
+ 
+ #include "ContainerHelpers.hh"
+@@ -582,6 +583,7 @@ void
+ Graph::deleteInEdge(Vertex *vertex,
+                     Edge *edge)
+ {
++  vertex->requiredsNotCurrent();
+   EdgeId edge_id = id(edge);
+   EdgeId prev = 0;
+   for (EdgeId i = vertex->in_edges_;
+@@ -598,6 +600,7 @@ void
+ Graph::deleteOutEdge(Vertex *vertex,
+                      Edge *edge)
+ {
++  vertex->requiredsNotCurrent();
+   EdgeId next = edge->vertex_out_next_;
+   EdgeId prev = edge->vertex_out_prev_;
+   if (prev)
+@@ -789,6 +792,7 @@ Graph::makeEdge(Vertex *from,
+   // Add in edge to to vertex.
+   edge->vertex_in_next_ = to->in_edges_;
+   to->in_edges_ = edge_id;
++  to->requiredsNotCurrent();
+ 
+   initArcDelays(edge);
+   if (pinsHaveAssignedDelay(from->pin(), to->pin(), arc_set, this))
+@@ -833,10 +837,14 @@ Graph::setArcDelay(Edge *edge,
+   if (variables_->pocvEnabled()) {
+     ArcDelay *delays = reinterpret_cast<ArcDelay*>(edge->arcDelays());
+     delays[index] = delay;
++    edge->from(this)->requiredsNotCurrent();
+   }
+   else {
+     float *delays = edge->arcDelays();
+-    delays[index] = delay.mean();
++    const float value = delay.mean();
++    if (std::bit_cast<uint32_t>(value) != std::bit_cast<uint32_t>(delays[index]))
++      edge->from(this)->requiredsNotCurrent();
++    delays[index] = value;
+   }
+ }
+ 
+@@ -866,10 +874,14 @@ Graph::setWireArcDelay(Edge *edge,
+   if (variables_->pocvEnabled()) {
+     ArcDelay *delays = reinterpret_cast<ArcDelay*>(edge->arcDelays());
+     delays[index] = delay;
++    edge->from(this)->requiredsNotCurrent();
+   }
+   else {
+     float *delays = edge->arcDelays();
+-    delays[index] = delay.mean();
++    const float value = delay.mean();
++    if (std::bit_cast<uint32_t>(value) != std::bit_cast<uint32_t>(delays[index]))
++      edge->from(this)->requiredsNotCurrent();
++    delays[index] = value;
+   }
+ }
+ 
+@@ -969,6 +981,7 @@ Graph::slewCount()
+ void
+ Graph::initArcDelays(Edge *edge)
+ {
++  edge->from(this)->requiredsNotCurrent();
+   size_t arc_count = edge->timingArcSet()->arcCount();
+   size_t delay_count = arc_count * ap_count_;
+   if (variables_->pocvEnabled()) {
+@@ -1112,6 +1125,8 @@ Vertex::init(Pin *pin,
+   out_edges_ = edge_id_null;
+   slews_ = nullptr;
+   paths_ = nullptr;
++  saved_requireds_ = nullptr;
++  required_state_ = 0;
+   tag_group_index_ = tag_group_index_max;
+   is_bidirect_drvr_ = is_bidirect_drvr;
+   is_reg_clk_ = is_reg_clk;
+@@ -1141,6 +1156,7 @@ Vertex::clear()
+   slews_ = nullptr;
+   delete [] paths_;
+   paths_ = nullptr;
++  deleteSavedRequireds();
+ }
+ 
+ void
+@@ -1286,6 +1302,27 @@ Vertex::deletePaths()
+   delete [] paths_;
+   paths_ = nullptr;
+   tag_group_index_ = tag_group_index_max;
++  deleteSavedRequireds();
++  requiredsNotCurrent();
++}
++
++void
++Vertex::setSavedRequireds(float *requireds)
++{
++  delete [] saved_requireds_;
++  saved_requireds_ = requireds;
++  required_state_.fetch_or(requireds_saved_bit, std::memory_order_acq_rel);
++}
++
++void
++Vertex::deleteSavedRequireds()
++{
++  if (hasSavedRequireds()) {
++    delete [] saved_requireds_;
++    saved_requireds_ = nullptr;
++    required_state_.fetch_and(static_cast<uint8_t>(~requireds_saved_bit),
++                              std::memory_order_acq_rel);
++  }
+ }
+ 
+ bool
+diff --git a/openroad/sta/include/sta/Graph.hh b/openroad/sta/include/sta/Graph.hh
+index 3266210e..9e6863d5 100644
+--- a/openroad/sta/include/sta/Graph.hh
++++ b/openroad/sta/include/sta/Graph.hh
+@@ -300,6 +300,39 @@ public:
+   [[nodiscard]] bool bfsPredecessorChanged() const { return bfs_predecessor_changed_; }
+   void setBfsPredecessorChanged(bool changed);
+ 
++  // Nothing the required times are found from (the paths' tags, the edges
++  // from the vertex and their delays, the fanout vertices' tags and
++  // required times) has changed since they were last found, so finding
++  // them again gives the same bits.
++  [[nodiscard]] bool requiredsCurrent() const
++  {
++    return required_state_.load(std::memory_order_acquire) & requireds_current_bit;
++  }
++  void setRequiredsCurrent()
++  {
++    required_state_.fetch_or(requireds_current_bit, std::memory_order_acq_rel);
++  }
++  // Always a read-modify-write: a thread that is finding the required times
++  // of this vertex has set requireds_current_bit before it reads those of the
++  // fanout. Either the bit is cleared here after that, or that thread sees
++  // what was written before this. A load alone could miss both.
++  void requiredsNotCurrent()
++  {
++    required_state_.fetch_and(static_cast<uint8_t>(~requireds_current_bit),
++                              std::memory_order_acq_rel);
++  }
++  // Setting the arrivals resets the required times of the paths. The
++  // values they had, by path index, are kept until the required times are
++  // found again. They are not valid required times meanwhile.
++  [[nodiscard]] bool hasSavedRequireds() const
++  {
++    return required_state_.load(std::memory_order_acquire) & requireds_saved_bit;
++  }
++  const float *savedRequireds() const { return saved_requireds_; }
++  // Takes ownership of requireds.
++  void setSavedRequireds(float *requireds);
++  void deleteSavedRequireds();
++
+   // ObjectTable interface.
+   [[nodiscard]] ObjectIdx objectIdx() const { return object_idx_; }
+   void setObjectIdx(ObjectIdx idx);
+@@ -323,6 +356,7 @@ protected:
+   float *slews_;
+   // Search
+   Path *paths_;
++  float *saved_requireds_;
+ 
+   // These fields are written by multiple threads, so they
+   // cannot share the same word as the following bit fields.
+@@ -330,6 +364,9 @@ protected:
+   uint32_t object_idx_;
+   // Each bit corresponds to a different BFS queue.
+   std::atomic<uint8_t> bfs_in_queue_; // 8
++  static constexpr uint8_t requireds_current_bit = 1;
++  static constexpr uint8_t requireds_saved_bit = 2;
++  std::atomic<uint8_t> required_state_;
+ 
+   // Bidirect pins have two vertices.
+   // This flag distinguishes the driver and load vertices.
+diff --git a/openroad/sta/include/sta/Search.hh b/openroad/sta/include/sta/Search.hh
+index ff748609..46182f2c 100644
+--- a/openroad/sta/include/sta/Search.hh
++++ b/openroad/sta/include/sta/Search.hh
+@@ -171,6 +171,12 @@ public:
+   Arrival pathClkPathArrival(const Path *path) const;
+ 
+   void deletePathGroups();
++  void setRequiredsCurrent()
++  {
++    if (!requireds_current_.load(std::memory_order_relaxed))
++      requireds_current_ = true;
++  }
++  [[nodiscard]] bool haveFilter() const { return have_filter_; }
+   ExceptionPath *exceptionTo(ExceptionPathType type,
+                              const Path *path,
+                              const Pin *pin,
+@@ -277,6 +283,10 @@ public:
+                          VertexSeq *filtered_arrivals = nullptr);
+   void insertFilteredArrivals(const VertexSeq &vertices);
+   void tnsInvalid(Vertex *vertex);
++  // Something other than the required times that the required times of
++  // the vertex or its fanins are found from has changed.
++  void requiredInputsChanged(Vertex *vertex);
++  void faninRequiredsNotCurrent(Vertex *vertex);
+   [[nodiscard]] bool arrivalsChanged(Vertex *vertex,
+                                      TagGroupBldr *tag_bldr);
+   BfsFwdIterator *arrivalIterator() const { return arrival_iter_; }
+@@ -540,6 +550,9 @@ protected:
+                              const MinMax *min_max) const;
+   void seedRequireds();
+   void seedInvalidRequireds();
++  void requiredInvalid1(Vertex *vertex);
++  void requiredsNotCurrent();
++  void saveRequireds(Vertex *vertex);
+   void findFilteredArrivals(bool thru_latches);
+   void findArrivalsSeed();
+   void seedFilterStarts();
+@@ -692,6 +705,8 @@ protected:
+   VertexSet invalid_endpoints_;
+ 
+   bool have_filter_{false};
++  // Some vertex may have Vertex::requiredsCurrent.
++  std::atomic<bool> requireds_current_{false};
+   ExceptionFrom *filter_from_{nullptr};
+   ExceptionThruSeq *filter_thrus_{nullptr};
+   ExceptionTo *filter_to_{nullptr};
+@@ -923,6 +938,11 @@ public:
+                        const MinMax *min_max) override;
+ 
+ protected:
++  bool canKeepRequireds(Vertex *vertex) const;
++  bool hasPendingFanout(Vertex *vertex) const;
++  bool restoreRequireds(Vertex *vertex);
++  void checkRequiredsCurrent(Vertex *vertex);
++
+   RequiredCmp required_cmp_;
+   VisitPathEnds *visit_path_ends_;
+ };
+diff --git a/openroad/sta/search/Search.cc b/openroad/sta/search/Search.cc
+index 5e6531b9..231fd36c 100644
+--- a/openroad/sta/search/Search.cc
++++ b/openroad/sta/search/Search.cc
+@@ -25,6 +25,8 @@
+ #include "Search.hh"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <bit>
+ #include <cstddef>
+ #include <vector>
+ 
+@@ -352,6 +354,7 @@ void
+ Search::setCrprApproxMissingRequireds(bool enabled)
+ {
+   crpr_approx_missing_requireds_ = enabled;
++  requiredsNotCurrent();
+ }
+ 
+ void
+@@ -458,6 +461,7 @@ Search::deletePaths(Vertex *vertex)
+              vertex->to_string(this));
+   TagGroup *tag_group = tagGroup(vertex);
+   if (tag_group) {
++    faninRequiredsNotCurrent(vertex);
+     vertex->deletePaths();
+     tag_group->decrRefCount();
+   }
+@@ -877,6 +881,7 @@ void
+ Search::requiredsInvalid()
+ {
+   debugPrint(debug_, "search", 1, "requireds invalid");
++  requiredsNotCurrent();
+   requireds_exist_ = false;
+   requireds_seeded_ = false;
+   clearInvalidVertices(*invalid_requireds_, BfsIndex::required_invalid);
+@@ -888,6 +893,8 @@ Search::requiredsInvalid()
+ void
+ Search::arrivalInvalid(Vertex *vertex)
+ {
++  if (vertex)
++    requiredInputsChanged(vertex);
+   if (arrivals_exist_) {
+     debugPrint(debug_, "search", 2, "arrival invalid {}",
+                vertex->to_string(this));
+@@ -903,6 +910,8 @@ Search::arrivalInvalid(Vertex *vertex)
+ void
+ Search::levelsChangedBefore()
+ {
++  // Loop breaking may change.
++  requiredsNotCurrent();
+   if (arrivals_exist_) {
+     arrival_iter_->clear([this] (Vertex *vertex) {
+       arrivalInvalid(vertex);
+@@ -973,6 +982,14 @@ Search::requiredInvalid(const Pin *pin)
+ 
+ void
+ Search::requiredInvalid(Vertex *vertex)
++{
++  if (vertex)
++    vertex->requiredsNotCurrent();
++  requiredInvalid1(vertex);
++}
++
++void
++Search::requiredInvalid1(Vertex *vertex)
+ {
+   if (requireds_exist_) {
+     debugPrint(debug_, "search", 2, "required invalid {}",
+@@ -985,6 +1002,57 @@ Search::requiredInvalid(Vertex *vertex)
+   }
+ }
+ 
++void
++Search::requiredsNotCurrent()
++{
++  // Visit the vertices only if one was made current since the last time.
++  if (graph_ && requireds_current_) {
++    requireds_current_ = false;
++    VertexIterator vertex_iter(graph_);
++    while (vertex_iter.hasNext()) {
++      Vertex *vertex = vertex_iter.next();
++      if (vertex->requiredsCurrent())
++        vertex->requiredsNotCurrent();
++    }
++  }
++}
++
++void
++Search::faninRequiredsNotCurrent(Vertex *vertex)
++{
++  VertexInEdgeIterator edge_iter(vertex, graph_);
++  while (edge_iter.hasNext()) {
++    Edge *edge = edge_iter.next();
++    edge->from(graph_)->requiredsNotCurrent();
++  }
++}
++
++void
++Search::requiredInputsChanged(Vertex *vertex)
++{
++  vertex->requiredsNotCurrent();
++  faninRequiredsNotCurrent(vertex);
++}
++
++// Save the required times of the vertex before setting its arrivals resets
++// them. When they are already saved the ones the paths have are reset values.
++void
++Search::saveRequireds(Vertex *vertex)
++{
++  if (!requireds_exist_ || variables_->pocvEnabled()) {
++    vertex->deleteSavedRequireds();
++    requiredInputsChanged(vertex);
++  }
++  else if (!vertex->hasSavedRequireds()) {
++    const Path *paths = vertex->paths();
++    const size_t path_count = tagGroup(vertex)->pathCount();
++    float *requireds = new float[path_count];
++    for (size_t i = 0; i < path_count; i++)
++      requireds[i] = paths[i].required().mean();
++    vertex->setSavedRequireds(requireds);
++  }
++}
++
+ ////////////////////////////////////////////////////////////////
+ 
+ void
+@@ -3004,10 +3072,14 @@ Search::setVertexArrivals(Vertex *vertex,
+     Path *prev_paths = vertex->paths();
+     TagGroup *tag_group = findTagGroup(tag_bldr, tag_group_cache);
+     if (tag_group == prev_tag_group) {
++      saveRequireds(vertex);
++      if (tag_bldr->tagsChanged(tag_group, prev_paths, this))
++        requiredInputsChanged(vertex);
+       tag_bldr->copyPaths(tag_group, prev_paths);
+-      requiredInvalid(vertex);
++      requiredInvalid1(vertex);
+     }
+     else {
++      requiredInputsChanged(vertex);
+       if (prev_tag_group) {
+         vertex->deletePaths();
+         prev_tag_group->decrRefCount();
+@@ -3767,6 +3839,12 @@ RequiredCmp::requiredsSave(Vertex *vertex,
+                            const StaState *sta)
+ {
+   bool requireds_changed = false;
++  // The required times differ in any bit from the last ones that were
++  // found, which are the ones the fanin required times are found from.
++  bool bits_changed = false;
++  const float *saved = vertex->hasSavedRequireds()
++    ? vertex->savedRequireds()
++    : nullptr;
+   Debug *debug = sta->debug();
+   // OpenROAD fork: ideal clock network requireds.
+   const bool reg_clk = vertex->isRegClk();
+@@ -3785,8 +3863,14 @@ RequiredCmp::requiredsSave(Vertex *vertex,
+     // OpenROAD fork: ideal clock network requireds.
+     if (!(reg_clk && isIdealRegClkPath(vertex, path->tag(sta))))
+       requireds_changed |= changed;
++    const float last_req = saved ? saved[path_index] : prev_req.mean();
++    bits_changed |= std::bit_cast<uint32_t>(req.mean())
++      != std::bit_cast<uint32_t>(last_req);
+     path->setRequired(req);
+   }
++  vertex->deleteSavedRequireds();
++  if (bits_changed || sta->variables()->pocvEnabled())
++    sta->search()->faninRequiredsNotCurrent(vertex);
+   return requireds_changed;
+ }
+ 
+@@ -3826,6 +3910,19 @@ RequiredVisitor::visit(Vertex *vertex)
+ {
+   debugPrint(debug_, "search", 2, "find required {}",
+              vertex->to_string(this));
++  if (vertex->requiredsCurrent() && canKeepRequireds(vertex)) {
++    if (debug_->check("required_check", 1))
++      checkRequiredsCurrent(vertex);
++    bool changed = restoreRequireds(vertex);
++    search_->tnsInvalid(vertex);
++    if (changed)
++      search_->requiredIterator()->enqueueFanin(vertex);
++    return;
++  }
++  // Set before finding them so that a change meanwhile is not lost.
++  vertex->setRequiredsCurrent();
++  search_->setRequiredsCurrent();
++  const bool keep = canKeepRequireds(vertex) && !hasPendingFanout(vertex);
+   required_cmp_.requiredsInit(vertex, this);
+   // Back propagate requireds from fanout.
+   visitFanoutPaths(vertex);
+@@ -3835,12 +3932,91 @@ RequiredVisitor::visit(Vertex *vertex)
+     visit_path_ends_->visitPathEnds(vertex, &seeder);
+   }
+   bool changed = required_cmp_.requiredsSave(vertex, this);
++  if (!keep)
++    vertex->requiredsNotCurrent();
+   search_->tnsInvalid(vertex);
+ 
+   if (changed)
+     search_->requiredIterator()->enqueueFanin(vertex);
+ }
+ 
++// The required times of the vertex depend only on what clears
++// Vertex::requiredsCurrent. The tags of clock paths and the clock to
++// output edges depend on more, endpoints on the path ends.
++bool
++RequiredVisitor::canKeepRequireds(Vertex *vertex) const
++{
++  const TagGroup *tag_group = search_->tagGroup(vertex);
++  return tag_group
++    && !tag_group->hasClkTag()
++    && !tag_group->hasGenClkSrcTag()
++    && !tag_group->hasFilterTag()
++    && !tag_group->hasLoopTag()
++    && !vertex->isRegClk()
++    && !search_->haveFilter()
++    && !variables_->pocvEnabled()
++    && !search_->isEndpoint(vertex);
++}
++
++// A fanout has reset required times.
++bool
++RequiredVisitor::hasPendingFanout(Vertex *vertex) const
++{
++  VertexOutEdgeIterator edge_iter(vertex, graph_);
++  while (edge_iter.hasNext()) {
++    Edge *edge = edge_iter.next();
++    if (!edge->role()->isLatchDtoQ()
++        && edge->to(graph_)->hasSavedRequireds())
++      return true;
++  }
++  return false;
++}
++
++// Do what finding the unchanged required times again does.
++// Return true if the requireds changed.
++bool
++RequiredVisitor::restoreRequireds(Vertex *vertex)
++{
++  bool changed = false;
++  if (vertex->hasSavedRequireds()) {
++    const float *saved = vertex->savedRequireds();
++    Path *paths = vertex->paths();
++    const size_t path_count = search_->tagGroup(vertex)->pathCount();
++    for (size_t i = 0; i < path_count; i++) {
++      const Required req(saved[i]);
++      changed |= !delayEqual(paths[i].required(), req, this);
++      paths[i].setRequired(req);
++    }
++    vertex->deleteSavedRequireds();
++  }
++  return changed;
++}
++
++// For testing: find the required times that will be kept.
++void
++RequiredVisitor::checkRequiredsCurrent(Vertex *vertex)
++{
++  static std::atomic<size_t> check_count{0};
++  required_cmp_.requiredsInit(vertex, this);
++  visitFanoutPaths(vertex);
++  const float *saved = vertex->hasSavedRequireds()
++    ? vertex->savedRequireds()
++    : nullptr;
++  const Path *paths = vertex->paths();
++  const size_t path_count = search_->tagGroup(vertex)->pathCount();
++  for (size_t i = 0; i < path_count; i++) {
++    const float last_req = saved ? saved[i] : paths[i].required().mean();
++    if (std::bit_cast<uint32_t>(required_cmp_.required(i).mean())
++        != std::bit_cast<uint32_t>(last_req))
++      report_->critical(1514, "{} required {} kept as {}",
++                        vertex->to_string(this),
++                        required_cmp_.required(i).mean(), last_req);
++  }
++  const size_t count = ++check_count;
++  if (count % 100000 == 0)
++    report_->report("required_check: {} vertices the same", count);
++}
++
+ bool
+ RequiredVisitor::visitFromToPath(const Pin *,
+                                  Vertex * /* from_vertex */,
+diff --git a/openroad/sta/search/Sta.cc b/openroad/sta/search/Sta.cc
+index 1e938a26..16a3f278 100644
+--- a/openroad/sta/search/Sta.cc
++++ b/openroad/sta/search/Sta.cc
+@@ -214,6 +214,10 @@ void
+ StaSimObserver::valueChangeAfter(const Pin *pin)
+ {
+   graph_delay_calc_->delayInvalid(pin);
++  // Loads too: the search does not go through a vertex that is constant.
++  graph_->verticesApply(pin, [this] (Vertex *vertex) {
++    search_->requiredInputsChanged(vertex);
++  });
+   Vertex *vertex = graph_->pinDrvrVertex(pin);
+   if (vertex) {
+     search_->arrivalInvalid(vertex);
+@@ -5390,6 +5394,7 @@ Sta::replaceEquivCellBefore(const Instance *inst,
+             Edge *edge = edge_iter.next();
+             if (!edge->isWire()) {
+               TimingArcSet *from_set = edge->timingArcSet();
++              vertex->requiredsNotCurrent();
+               // Find corresponding timing arc set.
+               TimingArcSet *to_set = to_cell->findTimingArcSet(from_set);
+               if (to_set)
+diff --git a/openroad/sta/search/TagGroup.cc b/openroad/sta/search/TagGroup.cc
+index 7d41e867..c83ba406 100644
+--- a/openroad/sta/search/TagGroup.cc
++++ b/openroad/sta/search/TagGroup.cc
+@@ -400,6 +400,22 @@ TagGroupBldr::matchesGroup(const TagGroup *tag_group) const
+   return true;
+ }
+ 
++bool
++TagGroupBldr::tagsChanged(const TagGroup *tag_group,
++                          const Path *paths,
++                          const StaState *sta) const
++{
++  if (!match_crpr_clk_pin_)
++    return true;
++  for (auto const [group_tag, group_path_index] : *tag_group->pathIndexMap()) {
++    const uint32_t path_index = path_index_map_.find(group_tag->matchId(true));
++    if (path_index == TagMatchIdMap::not_found
++        || paths[group_path_index].tag(sta) != paths_[path_index].tag(sta))
++      return true;
++  }
++  return false;
++}
++
+ void
+ TagGroupBldr::copyPaths(TagGroup *tag_group,
+                         Path *paths)
+diff --git a/openroad/sta/search/TagGroup.hh b/openroad/sta/search/TagGroup.hh
+index 7fd0ddcc..317d1050 100644
+--- a/openroad/sta/search/TagGroup.hh
++++ b/openroad/sta/search/TagGroup.hh
+@@ -174,6 +174,11 @@ public:
+   // The tag group has a match for every builder tag and no other tags
+   // (requires matchCrprClkPin()).
+   bool matchesGroup(const TagGroup *tag_group) const;
++  // A path in paths, which has tag_group, has another tag than
++  // copyPaths would give it.
++  bool tagsChanged(const TagGroup *tag_group,
++                   const Path *paths,
++                   const StaState *sta) const;
+   void copyPaths(TagGroup *tag_group,
+                  Path *paths);
+ 

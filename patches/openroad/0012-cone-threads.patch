@@ -1,0 +1,263 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 04:04:28 +0000
+Subject: [PATCH] rsz: update the required times of a fanout cone on all threads
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The cone update of the deferred required times ran on one thread. It
+now uses the parallel visit of the search, and the set of vertices
+already updated is a cheap mark array.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+--- a/openroad/rsz/include/rsz/Resizer.hh
++++ b/openroad/rsz/include/rsz/Resizer.hh
+@@ -200,6 +200,40 @@
+   odb::PtrMap<odb::dbMaster, VTMasterUsage> masters;
+ };
+ 
++// A set of graph vertices, given by Graph::id(), that is cheap to look up and
++// to clear.
++class VertexMarks
++{
++ public:
++  bool contains(sta::VertexId id) const
++  {
++    return id < marks_.size() && marks_[id] == current_;
++  }
++  // Returns false if the vertex was already in the set.
++  bool insert(sta::VertexId id)
++  {
++    if (id >= marks_.size()) {
++      marks_.resize(id + id / 8 + 1, 0);
++    }
++    if (marks_[id] == current_) {
++      return false;
++    }
++    marks_[id] = current_;
++    return true;
++  }
++  void clear()
++  {
++    if (++current_ == 0) {
++      marks_.assign(marks_.size(), 0);
++      current_ = 1;
++    }
++  }
++
++ private:
++  std::vector<uint32_t> marks_;
++  uint32_t current_ = 1;
++};
++
+ // Complete analysis data for a library
+ struct LibraryAnalysisData
+ {
+@@ -1223,8 +1257,7 @@
+   // own and those of its fanout. Skips the vertices in current and adds the
+   // updated ones, so clear it after every change to the design or its timing.
+   // Returns the number of vertices updated.
+-  int updateFanoutRequireds(sta::Vertex* vertex,
+-                            std::unordered_set<sta::Vertex*>& current);
++  int updateFanoutRequireds(sta::Vertex* vertex, VertexMarks& current);
+   void invalidateParasitics(sta::Net* net);
+   void addAcceptedLegacyMoveCount(int count);
+   void addRejectedLegacyMoveCount(int count);
+@@ -1321,6 +1354,8 @@
+   bool match_cell_footprint_ = false;
+   std::string path_group_;
+   bool defer_requireds_ = false;
++  // The vertices updated by the current setupSlack() read.
++  VertexMarks slack_marks_;
+   int stall_passes_ = 0;
+   float stall_gain_ = 0.0;
+   int setup_slack_count_ = 0;
+--- a/openroad/rsz/src/RepairHold.hh
++++ b/openroad/rsz/src/RepairHold.hh
+@@ -12,6 +12,7 @@
+ #include "db_sta/dbSta.hh"
+ #include "odb/db.h"
+ #include "odb/geom.h"
++#include "rsz/Resizer.hh"
+ #include "sta/Delay.hh"
+ #include "sta/Graph.hh"
+ #include "sta/GraphClass.hh"
+@@ -147,7 +148,7 @@
+   // Repair passes defer required times, see Resizer::setDeferRequireds().
+   bool defer_requireds_ = false;
+   // The vertices whose required times are current since the last change.
+-  std::unordered_set<sta::Vertex*> current_requireds_;
++  VertexMarks current_requireds_;
+   // The hold slack of an endpoint at its last visit that gained more than the
+   // stall limit asks for, and the visits since then.
+   struct StallState
+--- a/openroad/rsz/src/Resizer.cc
++++ b/openroad/rsz/src/Resizer.cc
+@@ -17,6 +17,7 @@
+ #include <limits>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <ranges>
+ #include <set>
+@@ -102,6 +103,7 @@
+ #include "sta/TimingRole.hh"
+ #include "sta/Transition.hh"
+ #include "sta/Units.hh"
++#include "sta/VertexVisitor.hh"
+ #include "stt/SteinerTreeBuilder.h"
+ #include "utl/Logger.h"
+ #include "utl/algorithms.h"
+@@ -182,6 +184,44 @@
+   return with_fanout;
+ }
+ 
++// Updates the required times of the vertices in a fanout cone and collects the
++// other vertices it is given. The copies of a parallel visit share the lists.
++class ConeRequiredVisitor : public sta::VertexVisitor
++{
++ public:
++  ConeRequiredVisitor(const sta::StaState* sta,
++                      const VertexMarks& cone,
++                      std::vector<sta::Vertex*>& outside,
++                      std::mutex& outside_lock)
++      : sta_(sta),
++        visitor_(sta),
++        cone_(cone),
++        outside_(outside),
++        outside_lock_(outside_lock)
++  {
++  }
++  sta::VertexVisitor* copy() const override
++  {
++    return new ConeRequiredVisitor(sta_, cone_, outside_, outside_lock_);
++  }
++  void visit(sta::Vertex* vertex) override
++  {
++    if (cone_.contains(sta_->graph()->id(vertex))) {
++      visitor_.visit(vertex);
++    } else {
++      const std::lock_guard<std::mutex> lock(outside_lock_);
++      outside_.push_back(vertex);
++    }
++  }
++
++ private:
++  const sta::StaState* sta_;
++  sta::RequiredVisitor visitor_;
++  const VertexMarks& cone_;
++  std::vector<sta::Vertex*>& outside_;
++  std::mutex& outside_lock_;
++};
++
+ // The incremental RC update of the invalid nets, then the required times.
+ // The repair setup profiler times the two steps.
+ void updateIncrementalTiming(est::EstimateParasitics* parasitics,
+@@ -7149,21 +7189,20 @@
+ // times as Search::findRequireds(level). WNS and TNS are not touched here:
+ // their history decides ties, so they must be updated only when they are
+ // asked for.
+-int Resizer::updateFanoutRequireds(sta::Vertex* vertex,
+-                                   std::unordered_set<sta::Vertex*>& current)
++int Resizer::updateFanoutRequireds(sta::Vertex* vertex, VertexMarks& current)
+ {
+-  if (current.contains(vertex)) {
++  if (current.contains(graph_->id(vertex))) {
+     return 0;
+   }
+   sta_->updateTiming(/*full=*/false);
+   sta::Search* search = sta_->search();
+   if (search->isEndpoint(vertex) && !vertex->hasFanout()) {
+     search->seedRequired(vertex);
+-    current.insert(vertex);
++    current.insert(graph_->id(vertex));
+     return 1;
+   }
+ 
+-  std::unordered_set<sta::Vertex*> seen{vertex};
++  current.insert(graph_->id(vertex));
+   std::vector<sta::Vertex*> cone{vertex};
+   for (size_t i = 0; i < cone.size(); i++) {
+     sta::VertexOutEdgeIterator edge_iter(cone[i], graph_);
+@@ -7175,49 +7214,44 @@
+         continue;
+       }
+       sta::Vertex* fanout = edge->to(graph_);
+-      if (!current.contains(fanout) && seen.insert(fanout).second) {
++      if (current.insert(edge->to())) {
+         cone.push_back(fanout);
+       }
+     }
+   }
+-  std::ranges::stable_sort(cone,
+-                           [](const sta::Vertex* lhs, const sta::Vertex* rhs) {
+-                             return lhs->level() > rhs->level();
+-                           });
+ 
+   // Queue all invalid vertices without visiting any level.
+   search->findRequireds(sta::Graph::vertex_level_max);
+   const std::vector<sta::Vertex*> invalid = takeQueuedRequireds(search);
+ 
+-  // The queue now holds only what the visits below add, which makes removing
+-  // from it cheap.
+-  sta::BfsBkwdIterator* queue = search->requiredIterator();
+-  for (sta::Vertex* invalid_vertex : invalid) {
+-    if (seen.contains(invalid_vertex)) {
+-      queue->enqueue(invalid_vertex);
+-    }
+-  }
+-  sta::RequiredVisitor visitor(sta_);
+   int update_count = 0;
+   for (sta::Vertex* cone_vertex : cone) {
+-    if (cone_vertex->hasFanout()) {
+-      // A visit queues the fanin if the required times changed.
+-      if (queue->inQueue(cone_vertex)) {
+-        queue->remove(cone_vertex);
+-        visitor.visit(cone_vertex);
+-        update_count++;
+-      }
+-    } else if (cone_vertex->bfsInQueue(sta::BfsIndex::required_invalid)) {
++    if (!cone_vertex->hasFanout()
++        && cone_vertex->bfsInQueue(sta::BfsIndex::required_invalid)) {
+       search->seedRequired(cone_vertex);
+       update_count++;
+     }
+   }
++
++  // Visit the queue down to the level of the vertex like
++  // Search::findRequireds(level), but put the vertices outside the cone back.
++  sta::BfsBkwdIterator* queue = search->requiredIterator();
++  std::vector<sta::Vertex*> outside;
+   for (sta::Vertex* invalid_vertex : invalid) {
+-    if (!seen.contains(invalid_vertex)) {
++    if (current.contains(graph_->id(invalid_vertex))) {
+       queue->enqueue(invalid_vertex);
++    } else {
++      outside.push_back(invalid_vertex);
+     }
+   }
+-  current.merge(seen);
++  const size_t outside_count = outside.size();
++  std::mutex outside_lock;
++  ConeRequiredVisitor visitor(sta_, current, outside, outside_lock);
++  update_count += queue->visitParallel(vertex->level(), &visitor);
++  update_count -= static_cast<int>(outside.size() - outside_count);
++  for (sta::Vertex* outside_vertex : outside) {
++    queue->enqueue(outside_vertex);
++  }
+   return update_count;
+ }
+ 
+@@ -7231,8 +7265,8 @@
+     return sta_slack();
+   }
+ 
+-  std::unordered_set<sta::Vertex*> current;
+-  const int update_count = updateFanoutRequireds(vertex, current);
++  slack_marks_.clear();
++  const int update_count = updateFanoutRequireds(vertex, slack_marks_);
+   sta::Slack slack = sta::MinMax::min()->initValue();
+   sta::VertexPathIterator path_iter(vertex, sta_);
+   while (path_iter.hasNext()) {

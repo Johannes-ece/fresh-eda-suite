@@ -1,0 +1,46 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 20:12:53 +0000
+Subject: [PATCH] grt: TestMaze3D without the region flags that 0005 removes
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+Test only. TestMaze3D checked after a search that no cell of in_region_
+was left marked. Patch 0005 removes in_region_, so the test no longer
+compiles; this drops that one check and nothing else. The other two
+checks of the search state stay. This test does not check that the
+routes stay the same.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/grt/test/cpp/TestMaze3D.cpp b/openroad/grt/test/cpp/TestMaze3D.cpp
+index 53b2dadb2..c9c349ed9 100644
+--- a/openroad/grt/test/cpp/TestMaze3D.cpp
++++ b/openroad/grt/test/cpp/TestMaze3D.cpp
+@@ -145,7 +145,6 @@ class Maze3DTestPeer
+   {
+     bool source_empty;
+     bool destination_marks_clear;
+-    bool region_clear;
+   };
+ 
+   static SearchState getSearchState(const FastRouteCore& router)
+@@ -155,10 +154,6 @@ class Maze3DTestPeer
+         .source_empty = router.maze_3d_scratch_.src_heap.empty(),
+         .destination_marks_clear
+         = !std::ranges::any_of(router.maze_3d_scratch_.pop_heap2, marked),
+-        .region_clear = !std::any_of(
+-            router.in_region_.data(),
+-            router.in_region_.data() + router.in_region_.num_elements(),
+-            marked),
+     };
+   }
+ 
+@@ -538,7 +533,6 @@ class Maze3DTest : public tst::Fixture
+     const auto state = Maze3DTestPeer::getSearchState(*router_);
+     EXPECT_TRUE(state.source_empty);
+     EXPECT_TRUE(state.destination_marks_clear);
+-    EXPECT_TRUE(state.region_clear);
+   }
+ 
+   void enableResistanceAware()

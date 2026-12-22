@@ -1,0 +1,561 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 17:13:50 +0000
+Subject: [PATCH] cts: -balanced_delay_buffers and -separate_only_macros
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+Delay chains of buffers whose rising and falling delays differ change
+the clock pulse width. -balanced_delay_buffers builds them only from
+buffers within 10 % (or the best one), the root buffer included.
+-separate_only_macros gives a tree of their own only to gaters and
+inverters that drive a macro; the others stay with the registers.
+-delay_buffer_derate now takes effect. All are off by default; off, the
+result is unchanged.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/cts/README.md b/openroad/cts/README.md
+index c98a3f9e9..19a883d94 100644
+--- a/openroad/cts/README.md
++++ b/openroad/cts/README.md
+@@ -69,6 +69,8 @@ clock_tree_synthesis
+     [-library liberty_library_name]
+     [-repair_clock_nets]
+     [-no_insertion_delay]
++    [-separate_only_macros]
++    [-balanced_delay_buffers]
+     [-useful_skew]
+ ```
+ 
+@@ -100,6 +102,8 @@ clock_tree_synthesis
+ | `-library` | This option specifies the name of Liberty library from which clock buffers will be selected, such as the LVT or uLVT library.  It is assumed that the library has already been loaded using the read_liberty command.  If this option is not specified, clock buffers will be chosen from the currently loaded libraries, which may not include LVT or uLVT cells. |
+ | `-repair_clock_nets` | This option includes fixing long wires inside CTS prior to latency adjustment with delay buffers. This can lead to a more balanced clock tree.  The default is not to perform clock net repair. |
+ | `-no_insertion_delay` | Ignore sink insertion delay in clock tree construction and balancing. |
++| `-separate_only_macros` | Macros and cells with an insertion delay get a tree of their own, ahead of the registers. By default clock gaters, buffers and most inverters in the clock network join that tree too. With this option they do so only if they drive a macro. The others stay with the registers and share their delay buffers, which leaves less pessimism between the registers in front of and behind such a cell. No separate tree is built behind them. The default is `False`. |
++| `-balanced_delay_buffers` | Build delay chains only from buffers that delay the rising and the falling clock edge about equally (within 10 %), or from the best one. The root buffer is a candidate too. A chain adds up the difference, which changes the clock pulse width and takes time from the paths between opposite edges. By default the buffers are chosen by their rising delay alone. |
+ | `-useful_skew` | Adds a second latency-balancing pass that inserts delay buffers to realize the per-register useful skew targets computed by the resizer, instead of only equalizing clock latencies. The default is `False` (disabled). |
+ 
+ #### Instance Name Prefixes
+diff --git a/openroad/cts/include/cts/TritonCTS.h b/openroad/cts/include/cts/TritonCTS.h
+index 9b7e36909..997836830 100644
+--- a/openroad/cts/include/cts/TritonCTS.h
++++ b/openroad/cts/include/cts/TritonCTS.h
+@@ -192,6 +192,7 @@ class TritonCTS
+       const std::vector<std::pair<odb::dbInst*, odb::dbMTerm*>>& sinks,
+       TreeBuilder* parentBuilder,
+       const std::string& macrosOrRegs);
++  bool drivesMacro(odb::dbITerm* input, odb::PtrSet<odb::dbNet>& visited);
+   bool needsSeparateTrees(
+       const std::vector<std::pair<odb::dbInst*, odb::dbMTerm*>>& macroSinks,
+       const std::vector<std::pair<odb::dbInst*, odb::dbMTerm*>>& registerSinks)
+diff --git a/openroad/cts/src/CtsOptions.h b/openroad/cts/src/CtsOptions.h
+index 5a0d0f5d4..f4107186e 100644
+--- a/openroad/cts/src/CtsOptions.h
++++ b/openroad/cts/src/CtsOptions.h
+@@ -284,6 +284,10 @@ class CtsOptions : public odb::dbBlockCallBackObj
+   bool getObstructionAware() const { return obsAware_; }
+   void enableInsertionDelay(bool insDelay) { insertionDelay_ = insDelay; }
+   bool insertionDelayEnabled() const { return insertionDelay_; }
++  void setOnlyMacrosSeparate(bool value) { onlyMacrosSeparate_ = value; }
++  bool onlyMacrosSeparate() const { return onlyMacrosSeparate_; }
++  void setBalancedDelayBuffers(bool value) { balancedDelayBuffers_ = value; }
++  bool balancedDelayBuffers() const { return balancedDelayBuffers_; }
+   void setBufferListInferred(bool inferred) { bufferListInferred_ = inferred; }
+   bool isBufferListInferred() const { return bufferListInferred_; }
+   void setSinkBufferInferred(bool inferred) { sinkBufferInferred_ = inferred; }
+@@ -405,6 +409,8 @@ class CtsOptions : public odb::dbBlockCallBackObj
+   stt::SteinerTreeBuilder* sttBuilder_ = nullptr;
+   bool obsAware_ = true;
+   bool insertionDelay_ = true;
++  bool onlyMacrosSeparate_ = false;
++  bool balancedDelayBuffers_ = false;
+   bool bufferListInferred_ = false;
+   bool sinkBufferInferred_ = false;
+   bool rootBufferInferred_ = false;
+diff --git a/openroad/cts/src/LatencyBalancer.cpp b/openroad/cts/src/LatencyBalancer.cpp
+index a2c08704e..2d4999075 100644
+--- a/openroad/cts/src/LatencyBalancer.cpp
++++ b/openroad/cts/src/LatencyBalancer.cpp
+@@ -48,6 +48,10 @@ namespace cts {
+ 
+ using utl::CTS;
+ 
++// Largest difference between the delays of the two clock edges through a delay
++// buffer, as a share of its delay
++constexpr double kMaxPulseDistortion = 0.1;
++
+ int LatencyBalancer::run()
+ {
+   if (useful_skew_) {
+@@ -483,6 +487,40 @@ void LatencyBalancer::computeSinkArrivalRecur(odb::dbNet* topClokcNet,
+   }
+ }
+ 
++std::vector<std::string> LatencyBalancer::pulseKeepingBuffers(double wl)
++{
++  if (!options_->balancedDelayBuffers()) {
++    return dlyBuffers_;
++  }
++  std::vector<double> distortions;
++  for (const std::string& buffer : dlyBuffers_) {
++    double wireCap = 0.0;
++    computeWireLumpedDelay(buffer, wl, wireCap);
++    const double rise = techChar_->computeBufferDelay(buffer, buffer, wireCap);
++    const double fall = techChar_->computeBufferDelay(
++        buffer, buffer, wireCap, sta::RiseFall::fall());
++    distortions.push_back(std::abs(rise - fall) / rise);
++    debugPrint(logger_,
++               CTS,
++               "insertion delay",
++               3,
++               "{} : rise {:.4e} fall {:.4e} distortion {:.3f}",
++               buffer,
++               rise,
++               fall,
++               distortions.back());
++  }
++  const double limit
++      = std::max(kMaxPulseDistortion, *std::ranges::min_element(distortions));
++  std::vector<std::string> buffers;
++  for (size_t i = 0; i < distortions.size(); i++) {
++    if (distortions[i] <= limit) {
++      buffers.push_back(dlyBuffers_[i]);
++    }
++  }
++  return buffers;
++}
++
+ DPResult LatencyBalancer::solveDP(int64_t target,
+                                   double wl,
+                                   const std::vector<odb::dbITerm*>& sinks,
+@@ -657,7 +695,6 @@ std::vector<std::string> LatencyBalancer::computeNumberOfDelayBuffers(
+   if (target <= 0 || buffersDelay_.empty()) {
+     return {};
+   }
+-  const std::vector<std::string>& dlyBuffers = dlyBuffers_;
+ 
+   // Compute initial best combinations of buffers to insert the target delay
+   std::vector<int64_t> dp(target + 1, 0);
+@@ -713,7 +750,8 @@ std::vector<std::string> LatencyBalancer::computeNumberOfDelayBuffers(
+     double wl = std::abs(offsetX) + std::abs(offsetY);
+ 
+     // Compute best buffer combination with per-case wire delays
+-    dpResult = solveDP(target, wl, sinks, dlyBuffers, loadPinsHwpl);
++    dpResult
++        = solveDP(target, wl, sinks, pulseKeepingBuffers(wl), loadPinsHwpl);
+ 
+     debugPrint(logger_,
+                CTS,
+@@ -784,7 +822,8 @@ void LatencyBalancer::balanceLatencies(int nodeId)
+             = std::llround(usefulSkewTarget(inst).value_or(0.0) * dpUnit_);
+       } else {
+         node->dlyNeeded
+-            = std::llround((worseDelay_ - *node->arrival) * dpUnit_);
++            = std::llround((worseDelay_ - *node->arrival) * dpUnit_
++                           * options_->getDelayBufferDerate());
+       }
+     }
+     return;
+diff --git a/openroad/cts/src/LatencyBalancer.h b/openroad/cts/src/LatencyBalancer.h
+index 54289926b..2be7d0a9c 100644
+--- a/openroad/cts/src/LatencyBalancer.h
++++ b/openroad/cts/src/LatencyBalancer.h
+@@ -111,6 +111,11 @@ class LatencyBalancer
+   static int backtrackCount(const std::vector<int>& dp_elements,
+                             const std::vector<int64_t>& bufDelays,
+                             int64_t target);
++  // All delay buffers. With balancedDelayBuffers those that delay both clock
++  // edges about equally when they drive each other over wl, or the best one: a
++  // chain adds up the distortion of the pulse, which takes time from the paths
++  // between opposite clock edges.
++  std::vector<std::string> pulseKeepingBuffers(double wl);
+   DPResult solveDP(int64_t target,
+                    double wl,
+                    const std::vector<odb::dbITerm*>& sinks,
+diff --git a/openroad/cts/src/TechChar.cpp b/openroad/cts/src/TechChar.cpp
+index 11ab17a32..259cee29f 100644
+--- a/openroad/cts/src/TechChar.cpp
++++ b/openroad/cts/src/TechChar.cpp
+@@ -715,9 +715,10 @@ void TechChar::initCharacterization()
+ 
+ sta::ArcDelay TechChar::computeBufferDelay(const std::string& driver,
+                                            const std::string& load,
+-                                           double load_cap)
++                                           double load_cap,
++                                           const sta::RiseFall* rf)
+ {
+-  sta::ArcDelay max_rise_delay = 0;
++  sta::ArcDelay max_delay = 0;
+ 
+   odb::dbMaster* driverMaster = db_->findMaster(driver.c_str());
+   sta::Cell* driverMasterCell = db_network_->dbToSta(driverMaster);
+@@ -732,7 +733,7 @@ sta::ArcDelay TechChar::computeBufferDelay(const std::string& driver,
+   sta::LibertyPort *inputLoad, *outputLoad;
+   libertyLoadCell->bufferPorts(inputLoad, outputLoad);
+ 
+-  load_cap += inputLoad->capacitance(sta::RiseFall::rise(), sta::MinMax::max());
++  load_cap += inputLoad->capacitance(rf, sta::MinMax::max());
+   for (sta::Scene* corner : openSta_->scenes()) {
+     const sta::Pvt* pvt
+         = openSta_->cmdMode()->sdc()->operatingConditions(sta::MinMax::max());
+@@ -745,9 +746,7 @@ sta::ArcDelay TechChar::computeBufferDelay(const std::string& driver,
+             = dynamic_cast<sta::GateTimingModel*>(arc->model());
+         const sta::RiseFall* in_rf = arc->fromEdge()->asRiseFall();
+         const sta::RiseFall* out_rf = arc->toEdge()->asRiseFall();
+-        // Only look at rise-rise arcs
+-        if (model != nullptr && in_rf == sta::RiseFall::rise()
+-            && out_rf == sta::RiseFall::rise()) {
++        if (model != nullptr && in_rf == rf && out_rf == rf) {
+           float arc_delay, arc_slew;
+           model->gateDelay(pvt, 0.0, load_cap, arc_delay, arc_slew);
+           // Cycle the arc_slew through the gate delay calculator once more
+@@ -755,15 +754,15 @@ sta::ArcDelay TechChar::computeBufferDelay(const std::string& driver,
+           // and once more
+           model->gateDelay(pvt, arc_slew, load_cap, arc_delay, arc_slew);
+ 
+-          if (delayGreater(arc_delay, max_rise_delay, openSta_)) {
+-            max_rise_delay = arc_delay;
++          if (delayGreater(arc_delay, max_delay, openSta_)) {
++            max_delay = arc_delay;
+           }
+         }
+       }
+     }
+   }
+ 
+-  return max_rise_delay;
++  return max_delay;
+ }
+ 
+ sta::ArcDelay TechChar::computeBufferDelay(
+@@ -896,6 +895,12 @@ void TechChar::createDelayBufList()
+   float prevDrvrRes = -1;
+   float prevInternalDelay = -1;
+   std::vector<std::string> buffersDrvRes = options_->getBufferList();
++  // The root buffer can delay as well, and a strong buffer keeps the pulse.
++  const std::string rootBuffer = options_->getRootBuffer();
++  if (options_->balancedDelayBuffers() && !rootBuffer.empty()
++      && std::ranges::find(buffersDrvRes, rootBuffer) == buffersDrvRes.end()) {
++    buffersDrvRes.push_back(rootBuffer);
++  }
+   // Sort buffers in ascending order of max cap limit
+   std::ranges::sort(
+       buffersDrvRes, [this](const std::string& buf1, const std::string& buf2) {
+diff --git a/openroad/cts/src/TechChar.h b/openroad/cts/src/TechChar.h
+index 299006f94..866e5a83e 100644
+--- a/openroad/cts/src/TechChar.h
++++ b/openroad/cts/src/TechChar.h
+@@ -176,9 +176,12 @@ class TechChar
+   void initSinkBufferInputCap();
+   utl::Logger* getLogger() { return options_->getLogger(); }
+ 
++  // Max delay over all scenes of an edge that enters and leaves driver as rf
+   sta::ArcDelay computeBufferDelay(const std::string& driver,
+                                    const std::string& load,
+-                                   double load_cap);
++                                   double load_cap,
++                                   const sta::RiseFall* rf
++                                   = sta::RiseFall::rise());
+   sta::ArcDelay computeBufferDelay(const std::string& driver,
+                                    const std::vector<odb::dbITerm*>& loads,
+                                    double load_cap);
+diff --git a/openroad/cts/src/TritonCTS.cpp b/openroad/cts/src/TritonCTS.cpp
+index 179908cc0..b9bb6cb7d 100644
+--- a/openroad/cts/src/TritonCTS.cpp
++++ b/openroad/cts/src/TritonCTS.cpp
+@@ -1815,6 +1815,11 @@ bool TritonCTS::separateMacroRegSinks(
+         }
+       }
+ 
++      if (nonSinkMacro && options_->onlyMacrosSeparate()) {
++        odb::PtrSet<odb::dbNet> visited;
++        nonSinkMacro = drivesMacro(iterm, visited);
++      }
++
+       if (hasInsertionDelay(inst, mterm) || nonSinkMacro || inst->isBlock()) {
+         macroSinks.emplace_back(inst, mterm);
+       } else {
+@@ -1859,6 +1864,29 @@ TreeBuilder* TritonCTS::addClockSinks(
+       options_, clockNet, topInputNet, parentBuilder, logger_, db_);
+ }
+ 
++// True if the clock that enters its cell at input reaches a macro or a cell with
++// an insertion delay.
++bool TritonCTS::drivesMacro(odb::dbITerm* input,
++                            odb::PtrSet<odb::dbNet>& visited)
++{
++  odb::dbITerm* output = getSingleOutput(input->getInst(), input);
++  if (output == nullptr || output->getNet() == nullptr
++      || !visited.insert(output->getNet()).second) {
++    return false;
++  }
++  for (odb::dbITerm* load : output->getNet()->getITerms()) {
++    if (!load->isInputSignal()) {
++      continue;
++    }
++    if (load->getInst()->isBlock()
++        || hasInsertionDelay(load->getInst(), load->getMTerm())
++        || (!isSink(load) && drivesMacro(load, visited))) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ // Registers get their own tree when macros carry insertion delays.
+ bool TritonCTS::needsSeparateTrees(
+     const std::vector<std::pair<odb::dbInst*, odb::dbMTerm*>>& macroSinks,
+diff --git a/openroad/cts/src/TritonCTS.i b/openroad/cts/src/TritonCTS.i
+index b22bc32f7..0237f76bc 100644
+--- a/openroad/cts/src/TritonCTS.i
++++ b/openroad/cts/src/TritonCTS.i
+@@ -250,6 +250,18 @@ set_insertion_delay(bool insDelay)
+   getTritonCts()->getParms()->enableInsertionDelay(insDelay);
+ }
+ 
++void
++set_only_macros_separate(bool value)
++{
++  getTritonCts()->getParms()->setOnlyMacrosSeparate(value);
++}
++
++void
++set_balanced_delay_buffers(bool value)
++{
++  getTritonCts()->getParms()->setBalancedDelayBuffers(value);
++}
++
+ void
+ set_useful_skew(bool usefulSkew)
+ {
+diff --git a/openroad/cts/src/TritonCTS.tcl b/openroad/cts/src/TritonCTS.tcl
+index 1212b716c..c5df4a334 100644
+--- a/openroad/cts/src/TritonCTS.tcl
++++ b/openroad/cts/src/TritonCTS.tcl
+@@ -407,6 +407,8 @@ sta::define_cmd_args "clock_tree_synthesis" {[-wire_unit unit]
+                                              [-library] \
+                                              [-repair_clock_nets] \
+                                              [-no_insertion_delay] \
++                                             [-separate_only_macros] \
++                                             [-balanced_delay_buffers] \
+                                              [-useful_skew]
+ }
+ 
+@@ -424,6 +426,7 @@ proc clock_tree_synthesis { args } {
+     flags {-post_cts_disable -sink_clustering_enable -balance_levels \
+            -obstruction_aware -no_obstruction_aware \
+            -dont_use_dummy_load -repair_clock_nets -no_insertion_delay \
++           -separate_only_macros -balanced_delay_buffers \
+            -useful_skew
+   }
+ 
+@@ -584,6 +587,9 @@ proc clock_tree_synthesis { args } {
+     cts::set_insertion_delay true
+   }
+ 
++  cts::set_only_macros_separate [info exists flags(-separate_only_macros)]
++  cts::set_balanced_delay_buffers [info exists flags(-balanced_delay_buffers)]
++
+   if { [info exists flags(-useful_skew)] } {
+     if { [info exists flags(-no_insertion_delay)] } {
+       utl::warn CTS 230 "-useful_skew is ignored because -no_insertion_delay\
+diff --git a/openroad/cts/test/BUILD b/openroad/cts/test/BUILD
+index 51e9add20..208de8ff1 100644
+--- a/openroad/cts/test/BUILD
++++ b/openroad/cts/test/BUILD
+@@ -66,6 +66,10 @@ COMPULSORY_TESTS = [
+ PASSFAIL_TESTS = [
+     "colocated_registers",
+     "dangling_clock_inverter",
++    "balanced_delay_buffers",
++    "delay_buffer_derate",
++    "separate_only_macros",
++    "separate_only_macros_split",
+     "dont_touch_sink",
+     "dont_touch_net",
+     "dont_touch_skipped_net",
+@@ -222,6 +226,16 @@ filegroup(
+                 "array_tile_ins_delay.lef",
+                 "array_tile_ins_delay.lib",
+             ],
++            "balanced_delay_buffers": [
++                "array_tile_ins_delay.lef",
++                "array_tile_ins_delay.lib",
++                "insertion_delay.def",
++            ],
++            "delay_buffer_derate": [
++                "array_tile_ins_delay.lef",
++                "array_tile_ins_delay.lib",
++                "insertion_delay.def",
++            ],
+             "insertion_delay": [
+                 "array_tile_ins_delay.lef",
+                 "array_tile_ins_delay.lib",
+@@ -266,6 +280,14 @@ filegroup(
+             "simple_test_hier": [
+                 "simple_test_hier_out.vok",
+             ],
++            "separate_only_macros": [
++                "inverter_sinks.def",
++            ],
++            "separate_only_macros_split": [
++                "array_tile_ins_delay.lef",
++                "array_tile_ins_delay.lib",
++                "insertion_delay.def",
++            ],
+             "skip_nets": [
+                 "gated_clock2.def",
+             ],
+diff --git a/openroad/cts/test/balanced_delay_buffers.tcl b/openroad/cts/test/balanced_delay_buffers.tcl
+new file mode 100644
+index 000000000..ec433a086
+--- /dev/null
++++ b/openroad/cts/test/balanced_delay_buffers.tcl
+@@ -0,0 +1,34 @@
++# -balanced_delay_buffers still delays the registers when the root buffer is the
++# only one that is not in -buf_list. All three buffers keep the clock pulse.
++source "helpers.tcl"
++
++source Nangate45/Nangate45.vars
++read_liberty Nangate45/Nangate45_typ.lib
++read_liberty array_tile_ins_delay.lib
++read_lef Nangate45/Nangate45.lef
++read_lef array_tile_ins_delay.lef
++read_def insertion_delay.def
++
++source Nangate45/Nangate45.rc
++source $layer_rc_file
++set_wire_rc -signal -layer $wire_rc_layer
++set_wire_rc -clock -layer $wire_rc_layer_clk
++
++create_clock -name core -period 5 clk
++
++set_cts_config -wire_unit 20 \
++  -distance_between_buffers 100 \
++  -sink_clustering_size 10 \
++  -sink_clustering_max_diameter 60 \
++  -num_static_layers 1 \
++  -root_buf CLKBUF_X3 \
++  -buf_list "CLKBUF_X1 CLKBUF_X2"
++
++tee -quiet -variable log {
++  clock_tree_synthesis -sink_clustering_enable -balanced_delay_buffers
++}
++
++check "the registers are delayed" \
++  { regexp {inserted [1-9][0-9]* delay buffers} $log } 1
++
++exit_summary
+diff --git a/openroad/cts/test/delay_buffer_derate.tcl b/openroad/cts/test/delay_buffer_derate.tcl
+new file mode 100644
+index 000000000..42cf94365
+--- /dev/null
++++ b/openroad/cts/test/delay_buffer_derate.tcl
+@@ -0,0 +1,34 @@
++# -delay_buffer_derate scales the delay that latency balancing adds: 1.0 (the
++# default) inserts 4 delay buffers here (see insertion_delay.tcl), 0.0 none.
++source "helpers.tcl"
++
++source Nangate45/Nangate45.vars
++read_liberty Nangate45/Nangate45_typ.lib
++read_liberty array_tile_ins_delay.lib
++read_lef Nangate45/Nangate45.lef
++read_lef array_tile_ins_delay.lef
++read_def insertion_delay.def
++
++source Nangate45/Nangate45.rc
++source $layer_rc_file
++set_wire_rc -signal -layer $wire_rc_layer
++set_wire_rc -clock -layer $wire_rc_layer_clk
++
++create_clock -name core -period 5 clk
++
++set_cts_config -wire_unit 20 \
++  -distance_between_buffers 100 \
++  -sink_clustering_size 10 \
++  -sink_clustering_max_diameter 60 \
++  -num_static_layers 1 \
++  -root_buf CLKBUF_X3 \
++  -buf_list CLKBUF_X3
++
++tee -quiet -variable log {
++  clock_tree_synthesis -sink_clustering_enable -delay_buffer_derate 0.0
++}
++
++check "no delay buffers with a derate of 0" \
++  { string match "*inserted 0 delay buffers*" $log } 1
++
++exit_summary
+diff --git a/openroad/cts/test/separate_only_macros.tcl b/openroad/cts/test/separate_only_macros.tcl
+new file mode 100644
+index 000000000..23cc66c55
+--- /dev/null
++++ b/openroad/cts/test/separate_only_macros.tcl
+@@ -0,0 +1,24 @@
++# -separate_only_macros: a clock gater directly on clk and the inverters drive no
++# macro, so clk keeps one tree for all its 9 sinks. Without the option clk is
++# split (see inverter_sinks.tcl).
++source "helpers.tcl"
++
++read_liberty Nangate45/Nangate45_typ.lib
++read_lef Nangate45/Nangate45.lef
++read_def inverter_sinks.def
++
++create_clock -period 5 clk
++
++source Nangate45/Nangate45.rc
++set_wire_rc -signal -layer metal1
++set_wire_rc -clock -layer metal2
++
++set_cts_config -root_buf CLKBUF_X3 -buf_list CLKBUF_X3
++
++tee -quiet -variable log { clock_tree_synthesis -separate_only_macros }
++
++check "clk is not split" { string match {*"clk" for macros*} $log } 0
++check "one tree has all sinks" \
++  { string match {*Clock net "clk" has 9 sinks*} $log } 1
++
++exit_summary
+diff --git a/openroad/cts/test/separate_only_macros_split.tcl b/openroad/cts/test/separate_only_macros_split.tcl
+new file mode 100644
+index 000000000..7c717ff26
+--- /dev/null
++++ b/openroad/cts/test/separate_only_macros_split.tcl
+@@ -0,0 +1,36 @@
++# -separate_only_macros still gives real macros a tree of their own and delays
++# the registers.
++source "helpers.tcl"
++
++source Nangate45/Nangate45.vars
++read_liberty Nangate45/Nangate45_typ.lib
++read_liberty array_tile_ins_delay.lib
++read_lef Nangate45/Nangate45.lef
++read_lef array_tile_ins_delay.lef
++read_def insertion_delay.def
++
++source Nangate45/Nangate45.rc
++source $layer_rc_file
++set_wire_rc -signal -layer $wire_rc_layer
++set_wire_rc -clock -layer $wire_rc_layer_clk
++
++create_clock -name core -period 5 clk
++
++set_cts_config -wire_unit 20 \
++  -distance_between_buffers 100 \
++  -sink_clustering_size 10 \
++  -sink_clustering_max_diameter 60 \
++  -num_static_layers 1 \
++  -root_buf CLKBUF_X3 \
++  -buf_list CLKBUF_X3
++
++tee -quiet -variable log {
++  clock_tree_synthesis -sink_clustering_enable -separate_only_macros
++}
++
++check "the macros have their own tree" \
++  { string match "*for macros has*" $log } 1
++check "the registers are delayed" \
++  { string match "*inserted 0 delay buffers*" $log } 0
++
++exit_summary

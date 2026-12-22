@@ -1,0 +1,281 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:30:13 +0000
+Subject: [PATCH] rsz: update only the required times that hold repair reads
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The same as for setup repair: hold repair reads the slacks of an
+endpoint and its fanout, and updates only the required times these
+depend on.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/rsz/include/rsz/Resizer.hh b/openroad/rsz/include/rsz/Resizer.hh
+index b0021b3..2c9224a 100644
+--- a/openroad/rsz/include/rsz/Resizer.hh
++++ b/openroad/rsz/include/rsz/Resizer.hh
+@@ -1209,6 +1209,12 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
+   // Sta::slack(vertex, rf, max), or of both transitions if rf is null. While
+   // required times are deferred it updates only the ones the slack depends on.
+   sta::Slack setupSlack(sta::Vertex* vertex, const sta::RiseFall* rf = nullptr);
++  // Updates the required times that the slacks of the vertex depend on: its
++  // own and those of its fanout. Skips the vertices in current and adds the
++  // updated ones, so clear it after every change to the design or its timing.
++  // Returns the number of vertices updated.
++  int updateFanoutRequireds(sta::Vertex* vertex,
++                            std::unordered_set<sta::Vertex*>& current);
+   void invalidateParasitics(sta::Net* net);
+   void addAcceptedLegacyMoveCount(int count);
+   void addRejectedLegacyMoveCount(int count);
+diff --git a/openroad/rsz/src/RepairHold.cc b/openroad/rsz/src/RepairHold.cc
+index d6a13a7..1af3f75 100644
+--- a/openroad/rsz/src/RepairHold.cc
++++ b/openroad/rsz/src/RepairHold.cc
+@@ -9,6 +9,7 @@
+ #include <optional>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "PathGroupFilter.hh"
+@@ -42,6 +43,7 @@
+ #include "sta/Transition.hh"
+ #include "utl/Logger.h"
+ #include "utl/mem_stats.h"
++#include "utl/scope.h"
+ 
+ namespace rsz {
+ 
+@@ -553,6 +555,12 @@ void RepairHold::repairHoldPass(sta::VertexSeq& hold_failures,
+                                 int& pass)
+ {
+   estimate_parasitics_->updateParasitics();
++  // Path group queries read the required times of paths without asking the
++  // timer to update them.
++  defer_requireds_ = resizer_->pathGroup().empty();
++  current_requireds_.clear();
++  const utl::SetAndRestore<bool> defer(resizer_->defer_requireds_,
++                                       defer_requireds_);
+   // Under -path_group each slack is a path query, so read it once per
+   // endpoint rather than on every comparison.
+   std::unordered_map<sta::Vertex*, sta::Slack> end_slacks;
+@@ -673,6 +681,10 @@ void RepairHold::repairEndHold(sta::Vertex* end_vertex,
+   // worst hold path need not belong to. Repair the group's own path so the
+   // buffers land on what was asked for.
+   const PathGroupFilter path_group_filter(resizer_);
++  // The worst path is read without a timing update.
++  if (defer_requireds_) {
++    resizer_->updateFanoutRequireds(end_vertex, current_requireds_);
++  }
+   sta::Path* end_path = path_group_filter.findWorstSlackPath(end_vertex, min_);
+   if (end_path) {
+     sta::Mode* mode = end_path->mode(sta_);
+@@ -722,7 +734,9 @@ void RepairHold::repairEndHold(sta::Vertex* end_vertex,
+             sta::Edge* edge = edge_iter.next();
+             sta::Vertex* fanout = edge->to(graph_);
+             if (pred.searchTo(fanout, mode) && pred.searchThru(edge, mode)) {
+-              sta::Slack fanout_hold_slack = sta_->slack(fanout, min_);
++              Slacks fanout_slacks;
++              sta::Slack fanout_hold_slack;
++              loadSlacks(fanout, fanout_slacks, fanout_hold_slack);
+               sta::Pin* load_pin = fanout->pin();
+               if (load_pin == nullptr) {
+                 continue;
+@@ -733,8 +747,6 @@ void RepairHold::repairEndHold(sta::Vertex* end_vertex,
+               }
+               if (fanout_hold_slack < hold_margin) {
+                 load_pins.push_back(load_pin);
+-                Slacks fanout_slacks;
+-                sta_->slacks(fanout, fanout_slacks);
+                 if (group_only) {
+                   // The buffer delays both transitions by what the group
+                   // needs; setup still answers for every path.
+@@ -829,6 +841,7 @@ void RepairHold::repairEndHold(sta::Vertex* end_vertex,
+                       && sta::fuzzyLess(setup_slack_after, setup_slack_before)
+                       && setup_slack_after < setup_margin)) {
+                 resizer_->journalRestore();
++                current_requireds_.clear();
+               } else {
+                 resizer_->journalEnd();
+                 inserted_buffer_count_ += move.buffers;
+@@ -845,6 +858,61 @@ void RepairHold::repairEndHold(sta::Vertex* end_vertex,
+   }
+ }
+ 
++void RepairHold::loadSlacks(sta::Vertex* vertex,
++                            Slacks& slacks,
++                            sta::Slack& hold_slack)
++{
++  if (!defer_requireds_) {
++    hold_slack = sta_->slack(vertex, min_);
++    sta_->slacks(vertex, slacks);
++    return;
++  }
++
++  const int update_count
++      = resizer_->updateFanoutRequireds(vertex, current_requireds_);
++  hold_slack = min_->initValue();
++  mergeInit(slacks);
++  sta::VertexPathIterator path_iter(vertex, sta_);
++  while (path_iter.hasNext()) {
++    const sta::Path* path = path_iter.next();
++    const sta::Slack path_slack = path->slack(sta_);
++    const sta::MinMax* min_max = path->minMax(sta_);
++    sta::Slack& slack = slacks[path->rfIndex(sta_)][min_max->index()];
++    if (sta::delayLess(path_slack, slack, sta_)) {
++      slack = path_slack;
++    }
++    if (min_max == min_ && sta::delayLess(path_slack, hold_slack, sta_)) {
++      hold_slack = path_slack;
++    }
++  }
++
++  // Compare some reads with a full update. It leaves nothing deferred, so
++  // most reads stay unchecked to let the later ones test the deferral.
++  if (logger_->debugCheck(RSZ, "defer_requireds", 1)) {
++    const char* result = "";
++    if (++slack_read_count_ % 97 == 0) {
++      sta_->findRequireds();
++      Slacks full_slacks;
++      sta_->slacks(vertex, full_slacks);
++      bool same = sta::delayAsFloat(sta_->slack(vertex, min_))
++                  == sta::delayAsFloat(hold_slack);
++      for (const int rf : sta::RiseFall::rangeIndex()) {
++        for (const int mm : {min_index_, max_index_}) {
++          same &= sta::delayAsFloat(full_slacks[rf][mm])
++                  == sta::delayAsFloat(slacks[rf][mm]);
++        }
++      }
++      result = same ? "same" : "DIFFERENT";
++    }
++    if (update_count > 0 || result[0] != '\0') {
++      logger_->report("defer_requireds: hold {} updated {} {}",
++                      network_->pathName(vertex->pin()),
++                      update_count,
++                      result);
++    }
++  }
++}
++
+ void RepairHold::mergeInit(Slacks& slacks)
+ {
+   slacks[rise_index_][min_index_] = sta::INF;
+@@ -896,6 +964,7 @@ RepairHold::HoldMoveStats RepairHold::makeHoldDelay(
+     return stats;
+   }
+ 
++  current_requireds_.clear();
+   buffer = resizer_->insertBufferBeforeLoads(
+       drvr_net, &load_pins_set, buffer_cell, &loc, "hold");
+   if (buffer == nullptr) {
+diff --git a/openroad/rsz/src/RepairHold.hh b/openroad/rsz/src/RepairHold.hh
+index f975d11..c481d17 100644
+--- a/openroad/rsz/src/RepairHold.hh
++++ b/openroad/rsz/src/RepairHold.hh
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <cstdint>
+ #include <unordered_set>
+ 
+ #include "db_sta/dbNetwork.hh"
+@@ -121,6 +122,10 @@ class RepairHold : public sta::dbStaState
+                               bool loads_have_out_port,
+                               sta::LibertyCell* buffer_cell,
+                               const odb::Point& loc);
++  // Sta::slacks(vertex, slacks), and Sta::slack(vertex, min) in hold_slack.
++  // While required times are deferred it updates only the ones the slacks
++  // depend on.
++  void loadSlacks(sta::Vertex* vertex, Slacks& slacks, sta::Slack& hold_slack);
+   bool checkMaxSlewCap(const sta::Pin* drvr_pin);
+   void mergeInit(Slacks& slacks);
+   void mergeInto(Slacks& from, Slacks& result);
+@@ -136,6 +141,12 @@ class RepairHold : public sta::dbStaState
+   std::unordered_set<const sta::Pin*> clk_tree_pins_;
+   bool clk_tree_pins_valid_ = false;
+ 
++  // Repair passes defer required times, see Resizer::setDeferRequireds().
++  bool defer_requireds_ = false;
++  // The vertices whose required times are current since the last change.
++  std::unordered_set<sta::Vertex*> current_requireds_;
++  int64_t slack_read_count_ = 0;
++
+   int resize_count_ = 0;
+   int inserted_buffer_count_ = 0;
+   int cloned_gate_count_ = 0;
+diff --git a/openroad/rsz/src/Resizer.cc b/openroad/rsz/src/Resizer.cc
+index e685f15..8c5ad2b 100644
+--- a/openroad/rsz/src/Resizer.cc
++++ b/openroad/rsz/src/Resizer.cc
+@@ -7149,21 +7149,24 @@ void Resizer::updateParasiticsAndTiming()
+ // times as Search::findRequireds(level). WNS and TNS are not touched here:
+ // their history decides ties, so they must be updated only when they are
+ // asked for.
+-// Returns the number of vertices updated.
+-static int findFanoutRequireds(sta::Vertex* vertex, sta::dbSta* sta)
++int Resizer::updateFanoutRequireds(sta::Vertex* vertex,
++                                   std::unordered_set<sta::Vertex*>& current)
+ {
+-  sta->updateTiming(/*full=*/false);
+-  sta::Search* search = sta->search();
++  if (current.contains(vertex)) {
++    return 0;
++  }
++  sta_->updateTiming(/*full=*/false);
++  sta::Search* search = sta_->search();
+   if (search->isEndpoint(vertex) && !vertex->hasFanout()) {
+     search->seedRequired(vertex);
++    current.insert(vertex);
+     return 1;
+   }
+ 
+-  const sta::Graph* graph = sta->graph();
+   std::unordered_set<sta::Vertex*> seen{vertex};
+   std::vector<sta::Vertex*> cone{vertex};
+   for (size_t i = 0; i < cone.size(); i++) {
+-    sta::VertexOutEdgeIterator edge_iter(cone[i], graph);
++    sta::VertexOutEdgeIterator edge_iter(cone[i], graph_);
+     while (edge_iter.hasNext()) {
+       const sta::Edge* edge = edge_iter.next();
+       const sta::TimingRole* role = edge->role();
+@@ -7171,8 +7174,8 @@ static int findFanoutRequireds(sta::Vertex* vertex, sta::dbSta* sta)
+           || edge->isDisabledLoop()) {
+         continue;
+       }
+-      sta::Vertex* fanout = edge->to(graph);
+-      if (seen.insert(fanout).second) {
++      sta::Vertex* fanout = edge->to(graph_);
++      if (!current.contains(fanout) && seen.insert(fanout).second) {
+         cone.push_back(fanout);
+       }
+     }
+@@ -7194,7 +7197,7 @@ static int findFanoutRequireds(sta::Vertex* vertex, sta::dbSta* sta)
+       queue->enqueue(invalid_vertex);
+     }
+   }
+-  sta::RequiredVisitor visitor(sta);
++  sta::RequiredVisitor visitor(sta_);
+   int update_count = 0;
+   for (sta::Vertex* cone_vertex : cone) {
+     if (cone_vertex->hasFanout()) {
+@@ -7214,6 +7217,7 @@ static int findFanoutRequireds(sta::Vertex* vertex, sta::dbSta* sta)
+       queue->enqueue(invalid_vertex);
+     }
+   }
++  current.merge(seen);
+   return update_count;
+ }
+ 
+@@ -7227,7 +7231,8 @@ sta::Slack Resizer::setupSlack(sta::Vertex* vertex, const sta::RiseFall* rf)
+     return sta_slack();
+   }
+ 
+-  const int update_count = findFanoutRequireds(vertex, sta_);
++  std::unordered_set<sta::Vertex*> current;
++  const int update_count = updateFanoutRequireds(vertex, current);
+   sta::Slack slack = sta::MinMax::min()->initValue();
+   sta::VertexPathIterator path_iter(vertex, sta_);
+   while (path_iter.hasNext()) {

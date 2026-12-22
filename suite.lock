@@ -250,16 +250,20 @@ rev = "c697720943f05f9be2cb52d9778f25c080a7b71c"
 date = "2026-12-21"
 build = "bazelisk build //:openroad"
 licence = "BSD-3-Clause (OpenSTA: GPL-3.0)"
-# The three drt/drc commits of Johannes-ece/OpenROAD claude/speedup-master, which sits on this
-# commit. Its sta-pointer commit is replaced by sta_patches; its ci commit is not taken.
+# The five drt/drc/grt commits of Johannes-ece/OpenROAD claude/speedup-next (head 40f3cb61bdc1),
+# which sits on this commit. Its two sta-pointer commits are replaced by sta_patches; its ci
+# commit is not taken.
 patches = [
   "0001-drt-make-the-maze-search-do-less-work-per-step.patch",
   "0002-drc-use-the-route-shape-boxes-to-skip-shorts-between.patch",
   "0003-drt-start-the-slowest-workers-of-a-batch-first.patch",
+  "0004-drt-search-the-maze-on-compact-data.patch",
+  "0005-grt-cheaper-maze-search-for-congested-designs.patch",
 ]
-patch_source = "https://github.com/Johannes-ece/OpenROAD/tree/claude/speedup-master"
-# The OpenSTA submodule of this commit, and the six commits of Johannes-ece/OpenSTA
-# claude/speedup-openroad on it (patches/opensta), applied there in the patched variant.
+patch_source = "https://github.com/Johannes-ece/OpenROAD/tree/claude/speedup-next"
+# The OpenSTA submodule of this commit, and the seven commits of Johannes-ece/OpenSTA
+# claude/build-sta3 (head c0aafa321ba8) on it (patches/opensta), applied there in the patched
+# variant.
 sta_path = "openroad/sta"
 sta_rev = "480a5f4e7f0c015f8930bbd5c3d1d7dada48d3ad"
 sta_patches = [
@@ -269,8 +273,44 @@ sta_patches = [
   "0004-Avoid-repeated-lookups-in-required-search-CRPR-pruni.patch",
   "0005-TagGroupBldr-copyPaths-copy-required-times-as-before.patch",
   "0006-PathVisitor-evaluate-each-arc-of-an-edge-once-per-vi.patch",
+  "0007-search-number-the-tags-that-match-and-look-them-up-b.patch",
 ]
-sta_patch_source = "https://github.com/Johannes-ece/OpenSTA/tree/claude/speedup-openroad"
+sta_patch_source = "https://github.com/Johannes-ece/OpenSTA/tree/claude/build-sta3"
+# The 30 patches of the variant all13, applied from the top of the tree after sta_patches,
+# because seven of them change files inside the OpenSTA submodule. Plain diffs without a fork
+# branch: the files are the source. Some are bug fixes and may change results (experimental).
+late_patches = [
+  "0006-route-tail3.patch",
+  "0007-skip-unchanged-v3.patch",
+  "0008-setup-unread-v2.patch",
+  "0009-hold-unread-v2.patch",
+  "0010-stall.patch",
+  "0011-threads.patch",
+  "0012-cone-threads.patch",
+  "0013-cts-levels.patch",
+  "0014-cts-half-branch.patch",
+  "0015-cts-dont-touch.patch",
+  "0016-setup-target-paths.patch",
+  "0017-bulk-slacks.patch",
+  "0018-sta-bug-fixes.patch",
+  "0019-sta-fanout-paths-threads.patch",
+  "0020-sta-sdf-order.patch",
+  "0021-sta-mode-loads.patch",
+  "0022-rcx-layer-count.patch",
+  "0023-cts-undriven-root.patch",
+  "0024-cts-unreached-sinks.patch",
+  "0025-dpl-abutting-macro.patch",
+  "0026-psm-open-strap.patch",
+  "0027-psm-macro-blockage.patch",
+  "0028-drt-minstep.patch",
+  "0029-drt-changed-net-rule.patch",
+  "0030-sta-loop-dead-edges.patch",
+  "0031-cts-delay-balance.patch",
+  "0032-rsz-clone-dont-touch.patch",
+  "0033-rsz-buffer-dont-touch-loads.patch",
+  "0034-grt-keep-slacks.patch",
+  "0035-grt-maze-test.patch",
+]
 # The patched build is experimental, not for production layouts, until the layout work that
 # owns these patches clears them: its version ends in -experimental. Use the baseline build.
 experimental = true

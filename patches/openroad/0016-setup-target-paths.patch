@@ -1,0 +1,282 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:43:04 +0000
+Subject: [PATCH] rsz: keep the pins of a target's path before moves change it
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The moves on later targets of a setup repair pass read the driver's
+input pin and the previous driver from the timing path, which an earlier
+committed move of the same pass can make invalid. They are now captured
+with their transitions when the target is made.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/rsz/src/OptimizerTypes.cc b/openroad/rsz/src/OptimizerTypes.cc
+index 95ebc53..100f13c 100644
+--- a/openroad/rsz/src/OptimizerTypes.cc
++++ b/openroad/rsz/src/OptimizerTypes.cc
+@@ -334,6 +334,14 @@ Target makePathDriverTarget(const sta::Path* endpoint_path,
+   target.driver_pin = target.driver_path != nullptr
+                           ? target.driver_path->pin(resizer.staState())
+                           : nullptr;
++  if (const sta::Path* input_path = target.inputPath(resizer)) {
++    target.driver_input_pin = input_path->pin(resizer.staState());
++    target.driver_input_rf = input_path->transition(resizer.staState());
++  }
++  if (const sta::Path* prev_driver_path = target.prevDriverPath(resizer)) {
++    target.prev_driver_pin = prev_driver_path->pin(resizer.staState());
++    target.prev_driver_rf = prev_driver_path->transition(resizer.staState());
++  }
+   const int load_index = path_index + 1;
+   const sta::Path* load_path = load_index < static_cast<int>(expanded.size())
+                                    ? expanded.path(load_index)
+diff --git a/openroad/rsz/src/OptimizerTypes.hh b/openroad/rsz/src/OptimizerTypes.hh
+index ea39479..0deda2b 100644
+--- a/openroad/rsz/src/OptimizerTypes.hh
++++ b/openroad/rsz/src/OptimizerTypes.hh
+@@ -438,8 +438,16 @@ struct Target
+   int path_index{-1};
+ 
+   // Selected driver stage on `path`.  inputPath() and prevDriverPath() walk
+-  // backward from this stage with Path::prevPath().
++  // backward from this stage with Path::prevPath().  Like endpoint_path, not
++  // valid any more once STA updates the arrivals after a committed move.
+   const sta::Path* driver_path{nullptr};
++  // The driver's input pin and the previous driver on the path, with the
++  // transitions of the path there.  Captured while the path is valid for the
++  // moves on later targets of the same pass.  Null where the path starts.
++  sta::Pin* driver_input_pin{nullptr};
++  const sta::RiseFall* driver_input_rf{nullptr};
++  sta::Pin* prev_driver_pin{nullptr};
++  const sta::RiseFall* prev_driver_rf{nullptr};
+   // The load the driver feeds on the path, captured while the path is valid:
+   // a through-filtered path end does not survive the next search.  Null when
+   // the path ends at the driver.
+@@ -547,8 +555,8 @@ struct UnbufferSlackParams
+   sta::Pin* upstream_driver_pin;
+   sta::Pin* buffer_input_pin;
+   sta::Instance* buffer_instance;
+-  const sta::Path* buffer_path;
+-  const sta::Path* upstream_path;
++  const sta::RiseFall* buffer_rf;
++  const sta::RiseFall* upstream_rf;
+   sta::LibertyCell* buffer_cell;
+   const float setup_slack_margin;
+   const sta::Scene* scene;
+diff --git a/openroad/rsz/src/Resizer.cc b/openroad/rsz/src/Resizer.cc
+index 62e9ab3..c254a4d 100644
+--- a/openroad/rsz/src/Resizer.cc
++++ b/openroad/rsz/src/Resizer.cc
+@@ -9375,12 +9375,12 @@ bool Resizer::estimatedUnbufferSlackOK(const rsz::UnbufferSlackParams& params,
+   }
+ 
+   // Measure both delay terms while checking the proposed removal.
+-  const sta::RiseFall* upstream_rf = params.upstream_path->transition(sta_);
++  const sta::RiseFall* upstream_rf = params.upstream_rf;
+   const float upstream_delay_delta
+       = new_delay[upstream_rf->index()] - old_delay[upstream_rf->index()];
+   const float buffer_delay_saved = bufferDelay(
+       params.buffer_cell,
+-      params.buffer_path->transition(sta_),
++      params.buffer_rf,
+       sta_->graphDelayCalc()->loadCap(
+           params.buffer_output_pin, params.scene, sta::MinMax::max()),
+       params.scene,
+diff --git a/openroad/rsz/src/move/BufferToInvertersCandidate.cc b/openroad/rsz/src/move/BufferToInvertersCandidate.cc
+index e00d48f..2073b31 100644
+--- a/openroad/rsz/src/move/BufferToInvertersCandidate.cc
++++ b/openroad/rsz/src/move/BufferToInvertersCandidate.cc
+@@ -46,9 +46,8 @@ MoveResult BufferToInvertersCandidate::apply()
+   // resolution, location queries) happens up front so a failure path returns
+   // rejectedMove() without having mutated anything.
+ 
+-  const sta::Path* prev_path = target_.prevDriverPath(resizer_);
+-  sta::Vertex* prev_vertex = prev_path ? prev_path->vertex(sta) : nullptr;
+-  if (prev_vertex == nullptr) {
++  const sta::Pin* prev_pin = target_.prev_driver_pin;
++  if (prev_pin == nullptr) {
+     return rejectedMove();
+   }
+ 
+@@ -108,7 +107,6 @@ MoveResult BufferToInvertersCandidate::apply()
+   }
+ 
+   // Upstream driver location
+-  const sta::Pin* prev_pin = prev_vertex->pin();
+   odb::Point drvr_loc = resizer_.dbNetwork()->location(prev_pin);
+ 
+   // Load centroid for the second inverter
+diff --git a/openroad/rsz/src/move/CloneGenerator.cc b/openroad/rsz/src/move/CloneGenerator.cc
+index d477a27..79ddde8 100644
+--- a/openroad/rsz/src/move/CloneGenerator.cc
++++ b/openroad/rsz/src/move/CloneGenerator.cc
+@@ -106,10 +106,7 @@ std::vector<FanoutSlack> collectFanoutSlacks(Resizer& resizer,
+   std::vector<FanoutSlack> fanout_slacks;
+   // Rank fanouts by slack delta so the clone steals the easiest half of the
+   // load set.
+-  const sta::Path* driver_path = target.driverPath(resizer);
+-  const sta::RiseFall* rf = driver_path != nullptr
+-                                ? driver_path->transition(resizer.staState())
+-                                : nullptr;
++  const sta::RiseFall* rf = target.driver_rf;
+   if (rf == nullptr) {
+     return fanout_slacks;
+   }
+diff --git a/openroad/rsz/src/move/SizeUpGenerator.cc b/openroad/rsz/src/move/SizeUpGenerator.cc
+index 77f6fb2..c4a37ad 100644
+--- a/openroad/rsz/src/move/SizeUpGenerator.cc
++++ b/openroad/rsz/src/move/SizeUpGenerator.cc
+@@ -120,25 +120,20 @@ bool SizeUpGenerator::loadStageContext(const Target& target,
+   load_cap
+       = resizer_.sta()->graphDelayCalc()->loadCap(drvr_pin, scene, min_max);
+ 
+-  const sta::Path* prev_drvr_path = target.prevDriverPath(resizer_);
+-  const sta::Path* drvr_path = target.driverPath(resizer_);
+-  const sta::TimingArc* in_arc = drvr_path != nullptr
+-                                     ? drvr_path->prevArc(resizer_.staState())
+-                                     : nullptr;
+-  in_port = in_arc != nullptr ? in_arc->from() : nullptr;
++  // Not from the timing path: an earlier move of the pass can invalidate it.
++  in_port = target.driver_input_pin != nullptr
++                ? resizer_.network()->libertyPort(target.driver_input_pin)
++                : nullptr;
+   if (in_port == nullptr) {
+     return false;
+   }
+-  in_rf = in_arc->fromEdge()->asRiseFall();
+-  drvr_rf = in_arc->toEdge()->asRiseFall();
++  in_rf = target.driver_input_rf;
++  drvr_rf = target.driver_rf;
+ 
+   prev_drive = 0.0f;
+-  if (prev_drvr_path != nullptr) {
+-    sta::Pin* prev_drvr_pin = prev_drvr_path->pin(resizer_.staState());
++  if (target.prev_driver_pin != nullptr) {
+     sta::LibertyPort* prev_drvr_port
+-        = prev_drvr_pin != nullptr
+-              ? resizer_.network()->libertyPort(prev_drvr_pin)
+-              : nullptr;
++        = resizer_.network()->libertyPort(target.prev_driver_pin);
+     if (prev_drvr_port != nullptr) {
+       const int lib_ap = scene->libertyIndex(min_max);
+       const sta::LibertyPort* scene_prev_drvr_port
+diff --git a/openroad/rsz/src/move/SizeUpMatchGenerator.cc b/openroad/rsz/src/move/SizeUpMatchGenerator.cc
+index 4647a27..6c75223 100644
+--- a/openroad/rsz/src/move/SizeUpMatchGenerator.cc
++++ b/openroad/rsz/src/move/SizeUpMatchGenerator.cc
+@@ -158,10 +158,7 @@ bool SizeUpMatchGenerator::resolveDriverTarget(
+ bool SizeUpMatchGenerator::loadPreviousDriverPin(const Target& target,
+                                                  sta::Pin*& prev_drvr_pin) const
+ {
+-  const sta::Path* prev_drvr_path = target.prevDriverPath(resizer_);
+-  prev_drvr_pin = prev_drvr_path != nullptr
+-                      ? prev_drvr_path->pin(resizer_.staState())
+-                      : nullptr;
++  prev_drvr_pin = target.prev_driver_pin;
+   return prev_drvr_pin != nullptr;
+ }
+ 
+diff --git a/openroad/rsz/src/move/SplitLoadGenerator.cc b/openroad/rsz/src/move/SplitLoadGenerator.cc
+index 8746a15..4f2255f 100644
+--- a/openroad/rsz/src/move/SplitLoadGenerator.cc
++++ b/openroad/rsz/src/move/SplitLoadGenerator.cc
+@@ -79,10 +79,7 @@ std::vector<FanoutSlack> collectRankedFanoutSlacks(Resizer& resizer,
+                                                    sta::Vertex* drvr_vertex)
+ {
+   std::vector<FanoutSlack> fanout_slacks;
+-  const sta::Path* driver_path = target.driverPath(resizer);
+-  const sta::RiseFall* rf = driver_path != nullptr
+-                                ? driver_path->transition(resizer.staState())
+-                                : nullptr;
++  const sta::RiseFall* rf = target.driver_rf;
+   if (rf == nullptr) {
+     return fanout_slacks;
+   }
+diff --git a/openroad/rsz/src/move/SwapPinsGenerator.cc b/openroad/rsz/src/move/SwapPinsGenerator.cc
+index 6a20da9..0ac035f 100644
+--- a/openroad/rsz/src/move/SwapPinsGenerator.cc
++++ b/openroad/rsz/src/move/SwapPinsGenerator.cc
+@@ -152,11 +152,9 @@ std::vector<std::unique_ptr<MoveCandidate>> SwapPinsGenerator::buildCandidates(
+ bool SwapPinsGenerator::loadInputPort(const Target& target,
+                                       sta::LibertyPort*& input_port) const
+ {
+-  const sta::Path* drvr_path = target.driverPath(resizer_);
+-  const sta::TimingArc* in_arc = drvr_path != nullptr
+-                                     ? drvr_path->prevArc(resizer_.staState())
+-                                     : nullptr;
+-  input_port = in_arc != nullptr ? in_arc->from() : nullptr;
++  input_port = target.driver_input_pin != nullptr
++                   ? resizer_.network()->libertyPort(target.driver_input_pin)
++                   : nullptr;
+   return input_port != nullptr && !input_port->direction()->isOutput();
+ }
+ 
+diff --git a/openroad/rsz/src/move/UnbufferGenerator.cc b/openroad/rsz/src/move/UnbufferGenerator.cc
+index 9fc698b..95e69ac 100644
+--- a/openroad/rsz/src/move/UnbufferGenerator.cc
++++ b/openroad/rsz/src/move/UnbufferGenerator.cc
+@@ -59,7 +59,6 @@ struct UnbufferSelectionContext
+   sta::LibertyCell* drvr_cell{nullptr};
+   sta::Pin* prev_drvr_pin{nullptr};
+   sta::Pin* drvr_input_pin{nullptr};
+-  const sta::Path* prev_drvr_path{nullptr};
+   const sta::Scene* scene{nullptr};
+   const sta::Scene* slack_scene{nullptr};
+   const sta::MinMax* min_max{nullptr};
+@@ -98,25 +97,8 @@ bool resolveDriverContext(UnbufferSelectionContext& ctx)
+ 
+ bool loadExpandedPath(UnbufferSelectionContext& ctx)
+ {
+-  const sta::Path* drvr_path = ctx.target.driverPath(ctx.resizer);
+-  const sta::TimingArc* in_arc
+-      = drvr_path != nullptr ? drvr_path->prevArc(ctx.resizer.staState())
+-                             : nullptr;
+-  const sta::LibertyPort* in_lib_port
+-      = in_arc != nullptr ? in_arc->from() : nullptr;
+-  if (in_lib_port == nullptr) {
+-    return false;
+-  }
+-
+-  ctx.prev_drvr_path = ctx.target.prevDriverPath(ctx.resizer);
+-  if (ctx.prev_drvr_path == nullptr) {
+-    return false;
+-  }
+-
+-  sta::Vertex* prev_drvr_vertex = ctx.prev_drvr_path->vertex(ctx.resizer.sta());
+-  ctx.drvr_input_pin = ctx.resizer.network()->findPin(ctx.drvr, in_lib_port);
+-  ctx.prev_drvr_pin
+-      = prev_drvr_vertex != nullptr ? prev_drvr_vertex->pin() : nullptr;
++  ctx.drvr_input_pin = ctx.target.driver_input_pin;
++  ctx.prev_drvr_pin = ctx.target.prev_driver_pin;
+   return ctx.drvr_input_pin != nullptr && ctx.prev_drvr_pin != nullptr;
+ }
+ 
+@@ -233,8 +215,8 @@ bool passesSlackGuard(const UnbufferSelectionContext& ctx)
+       .upstream_driver_pin = ctx.prev_drvr_pin,
+       .buffer_input_pin = ctx.drvr_input_pin,
+       .buffer_instance = ctx.drvr,
+-      .buffer_path = ctx.target.driverPath(ctx.resizer),
+-      .upstream_path = ctx.prev_drvr_path,
++      .buffer_rf = ctx.target.driver_rf,
++      .upstream_rf = ctx.target.prev_driver_rf,
+       .buffer_cell = ctx.drvr_cell,
+       .setup_slack_margin = ctx.setup_slack_margin,
+       .scene = ctx.slack_scene};
+diff --git a/openroad/rsz/src/move/UnbufferMtGenerator.cc b/openroad/rsz/src/move/UnbufferMtGenerator.cc
+index 24e163f..b533b5b 100644
+--- a/openroad/rsz/src/move/UnbufferMtGenerator.cc
++++ b/openroad/rsz/src/move/UnbufferMtGenerator.cc
+@@ -207,8 +207,10 @@ bool passesSlackGuard(UnbufferSelectionContext& ctx)
+       .upstream_driver_pin = ctx.prev_drvr_pin,
+       .buffer_input_pin = ctx.drvr_input_pin,
+       .buffer_instance = ctx.drvr,
+-      .buffer_path = ctx.target.driverPath(ctx.resizer),
+-      .upstream_path = ctx.prev_drvr_path,
++      .buffer_rf = ctx.target.driverPath(ctx.resizer)
++                       ->transition(ctx.resizer.staState()),
++      .upstream_rf
++      = ctx.prev_drvr_path->transition(ctx.resizer.staState()),
+       .buffer_cell = ctx.drvr_cell,
+       .setup_slack_margin = ctx.setup_slack_margin,
+       .scene = ctx.slack_scene};

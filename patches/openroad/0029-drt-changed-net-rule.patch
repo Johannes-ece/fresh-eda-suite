@@ -1,0 +1,29 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:22:38 +0000
+Subject: [PATCH] drt: read a wire back with the current rule of its net
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+A wire stored with a non-default rule is read back with the net's
+current rule for that layer, which may differ from the one it was
+routed with.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+--- a/openroad/drt/src/io/io.cpp
++++ b/openroad/drt/src/io/io.cpp
+@@ -838,7 +838,13 @@
+           case odb::dbWireDecoder::END_DECODE:
+             break;
+           case odb::dbWireDecoder::RULE:
++            // The wire is written with the current rule of the net, which
++            // may not be the one it was routed with.
+             path_rule = decoder.getRule();
++            if (path_rule != nullptr) {
++              odb::dbTechNonDefaultRule* net_rule = net->getNonDefaultRule();
++              path_rule = net_rule ? net_rule->getLayerRule(prevLayer) : nullptr;
++            }
+             break;
+           default:
+             break;

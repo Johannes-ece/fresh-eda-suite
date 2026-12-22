@@ -1,0 +1,169 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:07:14 +0000
+Subject: [PATCH] sta: define_scene keeps the port and net loads of its mode
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+Loads read into a mode with set_load and set_port_fanout_number were
+lost when define_scene made the scene of that mode.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/sta/include/sta/Sdc.hh b/openroad/sta/include/sta/Sdc.hh
+index 14e8fe9c316b10f085ee3aafc01f996c305aac9e..fc86e9e26a95a3cf6b2bace20bcdb1df41ca80e7 100644
+--- a/openroad/sta/include/sta/Sdc.hh
++++ b/openroad/sta/include/sta/Sdc.hh
+@@ -237,7 +237,6 @@ public:
+   Mode *mode() const { return mode_; }
+   // Note that Search may reference a Filter exception removed by clear().
+   void clear();
+-  void makeSceneBefore();
+   // Return true if pin is referenced by any constraint.
+   bool isConstrained(const Pin *pin) const;
+   // Return true if inst is referenced by any constraint.
+diff --git a/openroad/sta/sdc/Sdc.cc b/openroad/sta/sdc/Sdc.cc
+index a6158bcd1282cd13df26fe023d3fd779e1736435..0dc1aac7ee6682433a932d01aeb74a1eef84fb0f 100644
+--- a/openroad/sta/sdc/Sdc.cc
++++ b/openroad/sta/sdc/Sdc.cc
+@@ -575,12 +575,6 @@ Sdc::deleteInstanceBefore(const Instance *inst)
+   return deleted;
+ }
+ 
+-void
+-Sdc::makeSceneBefore()
+-{
+-  removeNetLoadCaps();
+-}
+-
+ void
+ Sdc::setAnnotatedSlew(const Pin *pin,
+                       const RiseFallBoth *rf,
+diff --git a/openroad/sta/sdc/test/cpp/TestSdcClasses.cc b/openroad/sta/sdc/test/cpp/TestSdcClasses.cc
+index b8dacecba061afd6cbae8e9963180c3cde03603c..de07ec49a1041ec224b64b82a4531f87cad1750f 100644
+--- a/openroad/sta/sdc/test/cpp/TestSdcClasses.cc
++++ b/openroad/sta/sdc/test/cpp/TestSdcClasses.cc
+@@ -4438,15 +4438,6 @@ TEST_F(SdcInitTest, SdcSetMinPulseWidthClock) {
+   }() ));
+ }
+ 
+-// Sdc: makeCornersAfter/makeCornersBefore
+-TEST_F(SdcInitTest, SdcMakeCornersBefore) {
+-  ASSERT_NO_THROW(( [&](){
+-  Sdc *sdc = sta_->cmdSdc();
+-  sdc->makeSceneBefore();
+-
+-  }() ));
+-}
+-
+ // Sdc: removeNetLoadCaps
+ // Sdc: initVariables
+ // Sdc: swapPortExtCaps
+diff --git a/openroad/sta/search/Sta.cc b/openroad/sta/search/Sta.cc
+index 9d5ac74ebfe308d696e78d566001ecf01acc22c2..381b7e1a262804a05f73e17dbeb4414c419f2065 100644
+--- a/openroad/sta/search/Sta.cc
++++ b/openroad/sta/search/Sta.cc
+@@ -2702,7 +2702,6 @@ Sta::makeScene(const std::string &name,
+       report_->error(1559, "Spef file {} not found.", spef_max_file);
+   }
+ 
+-  mode->sdc()->makeSceneBefore();
+   Scene *scene = makeScene(name, mode, parasitics_min, parasitics_max);
+   updateComponentsState();
+   if (graph_)
+diff --git a/openroad/sta/test/define_scene_loads.ok b/openroad/sta/test/define_scene_loads.ok
+new file mode 100644
+index 0000000000000000000000000000000000000000..a89b424a17d76fd94ad87ddba76c933fa01a29ab
+--- /dev/null
++++ b/openroad/sta/test/define_scene_loads.ok
+@@ -0,0 +1,46 @@
++###############################################################################
++# Created by write_sdc
++###############################################################################
++current_design top
++###############################################################################
++# Timing Constraints
++###############################################################################
++###############################################################################
++# Environment
++###############################################################################
++set_load -pin_load 5.0000 [get_ports {out}]
++set_load -wire_load 2.5000 [get_ports {out}]
++set_port_fanout_number 4 [get_ports {out}]
++set_load  1.5000 [get_nets {u1z}]
++###############################################################################
++# Design Rules
++###############################################################################
++
++Net out
++ Pin capacitance: 5.0000
++ Wire capacitance: 2.5000
++ Total capacitance: 7.5000
++ Number of drivers: 1
++ Number of loads: 1
++ Number of pins: 2
++
++Driver pins
++ r3/Q output (DFFHQx4_ASAP7_75t_R)
++
++Load pins
++ out output port wire 2.5000 pin 5.0000
++
++Net u1z
++ Pin capacitance: 0.2990-0.5263
++ Wire capacitance: 1.5000
++ Total capacitance: 1.7990-2.0263
++ Number of drivers: 1
++ Number of loads: 1
++ Number of pins: 2
++
++Driver pins
++ u1/Y output (BUFx2_ASAP7_75t_R)
++
++Load pins
++ u2/B input (AND2x2_ASAP7_75t_R) 0.2990-0.5263
++
+diff --git a/openroad/sta/test/define_scene_loads.sdc b/openroad/sta/test/define_scene_loads.sdc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ace64ce6a92a0bbc967609f9c5fa4f58cac49f3
+--- /dev/null
++++ b/openroad/sta/test/define_scene_loads.sdc
+@@ -0,0 +1,4 @@
++set_load -pin_load 5.0 [get_ports out]
++set_load -wire_load 2.5 [get_ports out]
++set_port_fanout_number 4 [get_ports out]
++set_load 1.5 [get_nets u1z]
+diff --git a/openroad/sta/test/define_scene_loads.tcl b/openroad/sta/test/define_scene_loads.tcl
+new file mode 100644
+index 0000000000000000000000000000000000000000..c93a1a43776b91afe1e069955fcad9edd43a5313
+--- /dev/null
++++ b/openroad/sta/test/define_scene_loads.tcl
+@@ -0,0 +1,16 @@
++# define_scene preserves port and net loads read into its mode
++read_liberty asap7_small.lib.gz
++read_verilog reg1_asap7.v
++link_design top
++read_sdc -mode m1 define_scene_loads.sdc
++define_scene s1 -mode m1 -liberty asap7_small
++define_scene s2 -mode m1 -liberty asap7_small
++
++set sdc_file "_define_scene_loads_out.sdc"
++write_sdc -no_timestamp $sdc_file
++set fp [open $sdc_file r]
++puts [read $fp]
++close $fp
++file delete -force $sdc_file
++report_net -digits 4 out
++report_net -digits 4 u1z
+diff --git a/openroad/sta/test/regression_vars.tcl b/openroad/sta/test/regression_vars.tcl
+index 75cdfc7951ee19df6b9b5cce0756963e2ba673fb..68fc72e07a19f12ff581fd863c3b4aca1b67c2d7 100644
+--- a/openroad/sta/test/regression_vars.tcl
++++ b/openroad/sta/test/regression_vars.tcl
+@@ -147,6 +147,7 @@ record_public_tests {
+   dcalc_incr_annotated_load_slew
+   dcalc_incr_out_to_out_arc
+   define_scene_conflicting_args
++  define_scene_loads
+   disable_clock_gating_check_cell
+   disable_clock_gating_check_deprecated
+   disable_clock_gating_check_inst
