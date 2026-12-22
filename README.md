@@ -145,7 +145,8 @@ exception to the first rule above). And
 [`patches/openroad`](patches/openroad), the three detailed-router and DRC commits of the fork
 branch `claude/speedup-master`, which sits on the locked OpenROAD commit, and
 [`patches/opensta`](patches/opensta), the six timing-search commits of the OpenSTA fork branch
-`claude/speedup-openroad`, which sits on that commit's OpenSTA submodule. The list is in
+`claude/speedup-openroad`, which sits on that commit's OpenSTA submodule, and
+[`patches/magic`](patches/magic), one DRC speed-up (the file is the source). The list is in
 [`patches/README.md`](patches/README.md).
 
 ### Icarus with PGO and LTO

@@ -110,3 +110,17 @@ the patched trees are the fork heads but for the submodule pointer and the CI wo
 The identity check of the bundles workflow ([`bundles/identity.sh`](../bundles/identity.sh))
 routes OpenROAD's `gcd_nangate45` flow test with the baseline and the patched build and requires
 byte-identical routed DEF, DRC report and STA report.
+
+## magic
+
+One patch on Magic `053bb638b299` (8.3.718), the locked commit. It was written and measured on
+8.3.677 (`3f1747b`); its two files, `drc/DRCextend.c` and `drc/DRCsubcell.c`, are unchanged
+from there to the locked commit, other files of `drc/` are not. Its commit is not on a public
+branch: the file is the source.
+
+| Patch | Commit | Upstream PR |
+|---|---|---|
+| magic 0001 drc: stop interaction and maxwidth searches once the result is known | `f7c1c2570228` | none |
+
+The reported errors stay the same: on a layout of about 38,000 cells the step that runs
+`drc listall why` took 9:33 instead of 36:54 on 8.3.677, with the same list of errors.

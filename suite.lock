@@ -214,7 +214,11 @@ date = "2026-12-20"
 describe = "8.3.718"
 licence = "HPND-style University of California notice"
 recipe = "nixpkgs magic-vlsi, source overridden"
-patches = []
+# A DRC speed-up; the reported errors stay the same. Written for 8.3.677 (3f1747b); its two
+# files are unchanged from there to this commit. See patches/README.md.
+patches = [
+  "0001-drc-stop-interaction-and-maxwidth-searches-once-the-.patch",
+]
 check = false
 flags = []
 
