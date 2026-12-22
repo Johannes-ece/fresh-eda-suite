@@ -1,9 +1,7 @@
-From d366a99d7a26b7cf948b43db5a47a0bf2808572f Mon Sep 17 00:00:00 2001
+From f24af97e1412e3613286f0a149ac026ad42ad713 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 15:43:53 +0000
-Subject: [PATCH 01/19] sdf: index scope children by name during annotation
-Upstream-PR: https://github.com/steveicarus/iverilog/pull/2131 (closed)
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 01/26] sdf: index scope children by name during annotation
 
 find_scope() scanned every child of a scope by name. It runs for each
 CELL instance and twice for each INTERCONNECT, so annotating a flat
@@ -141,6 +139,3 @@ index c60b53fe0..052d9c9d5 100644
        free(wildcard_cells);
        wildcard_cells = NULL;
        wildcard_capacity = 0;
--- 
-2.43.0
-

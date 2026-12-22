@@ -1,9 +1,7 @@
-From cc2197d581e38759217be45b024ff640e70ae92e Mon Sep 17 00:00:00 2001
+From 05fdf586cb66123d6b4ae44ae1b94cb3f1850d40 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 21:44:07 +0000
-Subject: [PATCH 10/19] vvp: improve memory locality of large netlists
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 09/26] vvp: improve memory locality of large netlists
 
 In a large gate-level simulation, values visit nets that are scattered
 over hundreds of megabytes.
@@ -325,6 +323,3 @@ index 7157c275a..82519af6f 100644
        vvp_vector4_t rep;
        switch (fil->filter_vec4(val, rep, 0, val.size())) {
  	  case vvp_net_fil_t::STOP:
--- 
-2.43.0
-

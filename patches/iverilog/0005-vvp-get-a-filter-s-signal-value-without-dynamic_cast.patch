@@ -1,9 +1,7 @@
-From b189266c8ec6135bd647381db5c357a7656746b3 Mon Sep 17 00:00:00 2001
+From b01d6a8f77618fd33ce849e326bc4354d7d924d8 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 17:31:52 +0000
-Subject: [PATCH 06/19] vvp: get a filter's signal value without dynamic_cast
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 05/26] vvp: get a filter's signal value without dynamic_cast
 
 Reading a signal from a thread (%load/vec4, %load/real and others) and
 from VPI cast the net's filter to vvp_signal_value with dynamic_cast.
@@ -390,6 +388,3 @@ index f419f2863..fc6484205 100644
  
        define_functor_symbol(label, net);
  
--- 
-2.43.0
-

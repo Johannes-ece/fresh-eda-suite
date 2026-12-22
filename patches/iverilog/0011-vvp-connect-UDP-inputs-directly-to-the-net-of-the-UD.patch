@@ -1,9 +1,7 @@
-From c5a963c95ff6d013cc672c29cfb9a3d8fa32ff66 Mon Sep 17 00:00:00 2001
+From 9e1a5981c32baf4c9e6762d0484c737a45e8401f Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 21:51:32 +0000
-Subject: [PATCH 12/19] vvp: connect UDP inputs directly to the net of the UDP
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 11/26] vvp: connect UDP inputs directly to the net of the UDP
 
 Every UDP input went through a net and a wide functor of its own before it
 reached the UDP, two more objects to load from memory for each input
@@ -159,6 +157,3 @@ index c8f7718b1..f375ad5d9 100644
        } else {
  	    vvp_send_vec4(dest, val, vthread_get_wt_context());
        }
--- 
-2.43.0
-

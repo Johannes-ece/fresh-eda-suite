@@ -1,0 +1,195 @@
+From 7f615c13d8a83d822c08555cb477f0c9f3adabea Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:57:17 +0000
+Subject: [PATCH 26/26] vvp: connect module paths with the same source only
+ once
+
+The paths of a cell often differ only in their condition. They all start at
+the same time, so a change of the source needs to be delivered to only one
+of them.
+---
+ vvp/compile.cc | 36 +++++++++++++++++++++++++++++++++++-
+ vvp/delay.cc   | 33 +++++++++++++++++----------------
+ vvp/delay.h    |  8 ++++++++
+ 3 files changed, 60 insertions(+), 17 deletions(-)
+
+diff --git a/vvp/compile.cc b/vvp/compile.cc
+index cceb95bde..30f6b9efe 100644
+--- a/vvp/compile.cc
++++ b/vvp/compile.cc
+@@ -2233,6 +2233,40 @@ struct __vpiModPath* compile_modpath(char*label, unsigned width,
+       return modpath;
+ }
+ 
++/*
++ * Connect a path to its source. The paths of a cell often differ only in their
++ * condition, and then share the input of the first path from the same source.
++ */
++static void connect_modpath_src(const vvp_fun_modpath*dst, vvp_net_t*net,
++				vvp_fun_modpath_src*obj, char edge_c,
++				const struct symb_s&src)
++{
++      struct source_s {
++	    std::string text;
++	    unsigned idx;
++	    char edge_c;
++	    const vvp_fun_modpath_src*obj;
++      };
++	// The paths of one destination are always together.
++      static const vvp_fun_modpath*sources_dst = 0;
++      static std::vector<source_s> sources;
++      if (sources_dst != dst) {
++	    sources_dst = dst;
++	    sources.clear();
++      }
++
++      for (const source_s&cur : sources) {
++	    if (cur.edge_c == edge_c && cur.idx == src.idx && cur.text == src.text) {
++		  obj->set_source(cur.obj);
++		  free(src.text);
++		  return;
++	    }
++      }
++
++      sources.push_back({src.text, src.idx, edge_c, obj});
++      input_connect(net, 0, src.text);
++}
++
+ static struct __vpiModPathSrc*make_modpath_src(struct __vpiModPath*path,
+ 					       char edge_c,
+ 					       const struct symb_s&src,
+@@ -2299,7 +2333,7 @@ static struct __vpiModPathSrc*make_modpath_src(struct __vpiModPath*path,
+ 	/* Save the vpiEdge directory into the input path term. */
+       srcobj->ifnone = ifnone;
+       srcobj->path_term_in.edge = vpi_edge;
+-      input_connect(net, 0, src.text);
++      connect_modpath_src(dst, net, obj, edge_c, src);
+       dst->add_modpath_src(obj, ifnone, &srcobj->path_term_in);
+ 
+       return srcobj;
+diff --git a/vvp/delay.cc b/vvp/delay.cc
+index c220d7c42..6e50a2154 100644
+--- a/vvp/delay.cc
++++ b/vvp/delay.cc
+@@ -945,11 +945,11 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+ 	// Look for these first, to evaluate no other conditions.
+       vvp_time64_t latest_time = 0;
+       for (const vvp_fun_modpath_src*cur = src_list_ ;  cur ;  cur=cur->next_) {
+-	    if (!cur->waiting_for_edge_ && cur->wake_time_ > latest_time)
+-		  latest_time = cur->wake_time_;
++	    if (!cur->waiting_for_edge() && cur->wake_time() > latest_time)
++		  latest_time = cur->wake_time();
+       }
+       for (vvp_fun_modpath_src*cur = src_list_ ;  cur ;  cur=cur->next_) {
+-	    if (!cur->waiting_for_edge_ && cur->wake_time_ == latest_time &&
++	    if (!cur->waiting_for_edge() && cur->wake_time() == latest_time &&
+ 		cur->enabled_())
+ 		  candidate_list.push_back(cur);
+       }
+@@ -958,17 +958,17 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+ 
+       else for (vvp_fun_modpath_src*cur = src_list_ ;  cur ;  cur=cur->next_) {
+ 	      /* A zero timestamp can also be a real edge at time zero. */
+-	    if (cur->waiting_for_edge_ || !cur->enabled_())
++	    if (cur->waiting_for_edge() || !cur->enabled_())
+ 		  continue;
+ 
+ 	    if (candidate_list.empty()) {
+ 		  candidate_list.push_back(cur);
+-		  candidate_wake_time = cur->wake_time_;
+-	    } else if (cur->wake_time_ == candidate_wake_time) {
++		  candidate_wake_time = cur->wake_time();
++	    } else if (cur->wake_time() == candidate_wake_time) {
+ 		  candidate_list.push_back(cur);
+-	    } else if (cur->wake_time_ > candidate_wake_time) {
++	    } else if (cur->wake_time() > candidate_wake_time) {
+ 		  candidate_list.assign(1, cur);
+-		  candidate_wake_time = cur->wake_time_;
++		  candidate_wake_time = cur->wake_time();
+ 	    } else {
+ 		  continue; /* Skip this entry. */
+ 	    }
+@@ -993,13 +993,13 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+             const vvp_time64_t ordinary_time = candidate_wake_time;
+ 
+             for (auto*cur = ifnone_list_; cur; cur = cur->next_) {
+-                  if (cur->waiting_for_edge_) continue;
+-                  if (cur->wake_time_ == ordinary_time &&
++                  if (cur->waiting_for_edge()) continue;
++                  if (cur->wake_time() == ordinary_time &&
+                       ordinary_input(cur->input_->expr)) continue;
+-                  if (candidate_list.empty() || cur->wake_time_ > candidate_wake_time) {
++                  if (candidate_list.empty() || cur->wake_time() > candidate_wake_time) {
+                         candidate_list.assign(1, cur);
+-                        candidate_wake_time = cur->wake_time_;
+-                  } else if (cur->wake_time_ == candidate_wake_time) {
++                        candidate_wake_time = cur->wake_time();
++                  } else if (cur->wake_time() == candidate_wake_time) {
+                         candidate_list.push_back(cur);
+                   }
+             }
+@@ -1029,7 +1029,7 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+ 	    vvp_time64_t error = ~vvp_time64_t(0);
+ 	    for (const auto*src : candidate_list) {
+ 		  const vvp_time64_t delay = src->delay_[edge];
+-		  const vvp_time64_t at = src->wake_time_ + delay;
++		  const vvp_time64_t at = src->wake_time() + delay;
+ 		  vvp_time64_t src_reject, src_error;
+ 		  src->pulse_limits(delay, src_reject, src_error);
+ 		  limit = std::min(limit, src_reject);
+@@ -1053,7 +1053,7 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+       const vvp_fun_modpath_src*src = *cur;
+ 
+       for (unsigned idx = 0 ;  idx < 12 ;  idx += 1) {
+-	    out_at[idx] = src->wake_time_ + src->delay_[idx];
++	    out_at[idx] = src->wake_time() + src->delay_[idx];
+ 	    if (out_at[idx] <= now)
+ 		  out_at[idx] = 0;
+ 	    else
+@@ -1063,7 +1063,7 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+       for (++ cur ; cur != candidate_list.end() ; ++ cur ) {
+ 	    src = *cur;
+ 	    for (unsigned idx = 0 ;  idx < 12 ;  idx += 1) {
+-		  vvp_time64_t tmp = src->wake_time_ + src->delay_[idx];
++		  vvp_time64_t tmp = src->wake_time() + src->delay_[idx];
+ 		  if (tmp <= now)
+ 			tmp = 0;
+ 		  else
+@@ -1112,6 +1112,7 @@ vvp_fun_modpath_src::vvp_fun_modpath_src(vvp_time64_t const del[12], bool wait_f
+ 	    delay_[idx] = del[idx];
+ 
+       next_ = 0;
++      source_ = this;
+       wake_time_ = 0;
+       condition_ = 0;
+       condition_flag_ = true;
+diff --git a/vvp/delay.h b/vvp/delay.h
+index e674def97..4a1a4c7d8 100644
+--- a/vvp/delay.h
++++ b/vvp/delay.h
+@@ -250,6 +250,10 @@ class vvp_fun_modpath_src  : public vvp_net_fun_t {
+ 
+       void set_condition(const vvp_path_cond*cond) { condition_ = cond; }
+ 
++	// Paths with the same source and edge all start at the same time, so
++	// only the first of them is connected to the source.
++      void set_source(const vvp_fun_modpath_src*first) { source_ = first; }
++
+       void set_pulse_limits(const vvp_pulse_limits_s&limits) { pulse_ = limits; }
+       void pulse_limits(vvp_time64_t delay, vvp_time64_t&reject, vvp_time64_t&error) const
+       {
+@@ -261,10 +265,14 @@ class vvp_fun_modpath_src  : public vvp_net_fun_t {
+ 	// Look at the condition of the path.
+       bool enabled_() const;
+ 
++      vvp_time64_t wake_time() const { return source_->wake_time_; }
++      bool waiting_for_edge() const { return source_->waiting_for_edge_; }
++
+ 	// Used by vvp_fun_modpath to keep a list of modpath_src objects.
+       vvp_fun_modpath_src*next_;
+       const __vpiModPathTerm*input_;
+ 
++      const vvp_fun_modpath_src*source_;
+       vvp_time64_t wake_time_;
+ 	// The condition is evaluated here, or it is a net that sets the flag.
+       const vvp_path_cond*condition_;

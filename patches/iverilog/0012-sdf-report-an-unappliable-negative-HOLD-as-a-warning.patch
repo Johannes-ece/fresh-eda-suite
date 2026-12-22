@@ -1,9 +1,7 @@
-From 96b678d1d8302c115d7bbde9b927e13f3e12cfe0 Mon Sep 17 00:00:00 2001
+From d3b58aa7fc3f51c260e506873edf63d9e95c3aed Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 18:33:00 +0000
-Subject: [PATCH 13/19] sdf: report an unappliable negative HOLD as a warning
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 12/26] sdf: report an unappliable negative HOLD as a warning
 
 A negative HOLD needs VVP to shift the delayed data of a $setuphold.
 VVP refuses the shift when the delayed data was already delivered or
@@ -219,6 +217,3 @@ index 052d9c9d5..766015d92 100644
        vpi_printf("SDF ERROR: %s:%d: SETUPHOLD limit update did not take effect in %s.\n",
                   sdf_fname, lineno, vpi_get_str(vpiFullName, scope));
        return false;
--- 
-2.43.0
-

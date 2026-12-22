@@ -1,9 +1,7 @@
-From c2bf5df49677382d23f085addef2c6a4cc22389e Mon Sep 17 00:00:00 2001
+From 3c2e973f6b301aa05223ba8ae9df2db982226305 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 22:48:39 +0000
-Subject: [PATCH 17/19] sdf: do not leave timing checks weaker than requested
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 16/26] sdf: do not leave timing checks weaker than requested
 
 The $setuphold checks of one data signal share its delayed copy. If the
 negative HOLD of one check is applied first, the delay for it can leave
@@ -507,6 +505,3 @@ index 739c4184b..c6cddae09 100644
        free_scope_indexes();
        free(wildcard_cells);
        wildcard_cells = NULL;
--- 
-2.43.0
-

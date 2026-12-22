@@ -1,10 +1,8 @@
-From d84d8915d3e7ad6ab691406b355554ed603ea846 Mon Sep 17 00:00:00 2001
+From 49566e9e3d5569ba8e08e49271b0a5d5c08a603b Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 16:51:58 +0000
-Subject: [PATCH 04/19] vvp: compile $realtime without arguments to an
+Subject: [PATCH 03/26] vvp: compile $realtime without arguments to an
  instruction
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
 
 Each $realtime call went through the generic VPI system function path:
 build the call, find the enclosing module, query the scaled time and
@@ -85,6 +83,3 @@ index f2ebf8c72..f251b3468 100644
  bool of_PUSHI_REAL(vthread_t thr, vvp_code_t cp)
  {
        double mant = cp->bit_idx[0];
--- 
-2.43.0
-

@@ -1,9 +1,7 @@
-From c80747ab5437b292ea63822fac4a35d2de115b61 Mon Sep 17 00:00:00 2001
+From 9b86d9b4b4d935f926226c27b3aeda2e3f3f846c Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 17:38:52 +0000
-Subject: [PATCH 07/19] vvp: look up combinational UDP outputs in a table
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 06/26] vvp: look up combinational UDP outputs in a table
 
 A combinational UDP matched its inputs against every row of its table
 on each input change. For devices with up to six inputs, fill a table
@@ -98,6 +96,3 @@ index 3f842a4d3..b3595c9f1 100644
  };
  
  /*
--- 
-2.43.0
-

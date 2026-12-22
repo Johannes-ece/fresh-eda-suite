@@ -1,9 +1,7 @@
-From aefa4cc4f006fb02fc1c59e4ad0b6f3089ee4fe0 Mon Sep 17 00:00:00 2001
+From 5b7a965e0a18be551fa052711548e2cad2f54bf0 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:13:25 +0000
-Subject: [PATCH 19/19] sdf: add -sdf-exact for exact signed timing limits
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 18/26] sdf: add -sdf-exact for exact signed timing limits
 
 All users of a data signal share one delayed copy for negative limits.
 Latches often have windows for rising and falling data that do not
@@ -2162,6 +2160,3 @@ index a36ea888c..e68df7370 100644
  .TP 8
  .B +pulse_r/\fIN\fR, \fB+pulse_e/\fIN\fR
  Set the reject and error limit of module paths to N percent of the path
--- 
-2.43.0
-

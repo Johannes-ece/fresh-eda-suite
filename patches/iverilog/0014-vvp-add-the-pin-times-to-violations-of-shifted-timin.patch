@@ -1,10 +1,8 @@
-From 0cd78b94e50c94b3ce31a1ee4608ea7fca1b1707 Mon Sep 17 00:00:00 2001
+From c1e690a13cc6056b3b0889f74d576c286531b72b Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 22:34:52 +0000
-Subject: [PATCH 15/19] vvp: add the pin times to violations of shifted timing
+Subject: [PATCH 14/26] vvp: add the pin times to violations of shifted timing
  checks
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
 
 With a negative limit, a check compares delayed copies of its signals. The
 interval and limit in its message are those of the copies, which match
@@ -143,6 +141,3 @@ index ce619de55..21c5d3fe9 100644
 +		       "hold", hold_limit_, negative_hold);
        notify_timing_violation(vpi_tchk, vpi_tchk->notifier_);
  }
--- 
-2.43.0
-

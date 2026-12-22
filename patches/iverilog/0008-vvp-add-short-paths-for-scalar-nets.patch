@@ -1,9 +1,7 @@
-From deac179d8b4deaefe1d44c8400e55a314705db80 Mon Sep 17 00:00:00 2001
+From 4e19103f68d464040793dd90bb5da29cd47a17a3 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 21:44:07 +0000
-Subject: [PATCH 09/19] vvp: add short paths for scalar nets
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 08/26] vvp: add short paths for scalar nets
 
 In gate-level simulation nearly all values are one bit wide. Do the
 common work for them without going through the general code:
@@ -304,6 +302,3 @@ index b263c2deb..8c10a38f5 100644
        value_callback*vpi_callbacks_;
        struct __vpi_array_word*array_words_;
  };
--- 
-2.43.0
-

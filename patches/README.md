@@ -10,16 +10,60 @@ upstream head, never to old releases, and a patch is dropped as soon as upstream
 
 ## iverilog
 
-Source: branch `claude/sdf-speed-3` of
-[Johannes-ece/iverilog](https://github.com/Johannes-ece/iverilog), head `aefa4cc4f006`, 19
-commits on upstream master `eb2f75a2a2dc` (the locked commit), linear. The queue is those 19
-commits, in order. `-sdf-exact` (patch 0019) is a vvp option, off by default.
+26 patches on upstream master `eb2f75a2a2dc` (the locked commit), linear, in `git
+format-patch` form. The sha256 of their concatenation in order is
+`711be22292db07bf25410e873a112e27111cc9ea3c0361e5561fe1bd645969e5`. Their commits are not on a
+public branch: the files are the source, and their headers carry no `Patch-Branch:` or
+`Upstream-PR:` line (patches 0001 and 0002 were proposed in
+[steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131), closed).
+`-sdf-exact` (patch 0018) is a vvp option, off by default.
+
+**Replaced queue.** Until 22 December 2026 the queue was the 19 commits of branch
+`claude/sdf-speed-3` of [Johannes-ece/iverilog](https://github.com/Johannes-ece/iverilog), head
+`aefa4cc4f006`; the Icarus bundles of releases `tg-bundles-20261221` and `tg-bundles-20261222`
+were built from it. Its patch 0003, "elab: implement simple module path conditions as one UDP"
+(`b2f7d1380967`), can give a conditional module path the wrong delay when the source of the
+path is part of its own condition, or changes in the same time step as another input of the
+condition. The new queue drops that patch; patch 0019 instead writes a path's condition as one
+`.path_cond` statement that vvp evaluates only when the path asks for it, with the value the
+condition's gates would have delivered.
+
+| Patch | Subject |
+|---|---|
+| 0001 | sdf: index scope children by name during annotation |
+| 0002 | vvp: avoid heap allocations in module path and INTERCONNECT events |
+| 0003 | vvp: compile $realtime without arguments to an instruction |
+| 0004 | vvp: look up timing check terminals once |
+| 0005 | vvp: get a filter's signal value without dynamic_cast |
+| 0006 | vvp: look up combinational UDP outputs in a table |
+| 0007 | vvp: keep UDP inputs only as table masks |
+| 0008 | vvp: add short paths for scalar nets |
+| 0009 | vvp: improve memory locality of large netlists |
+| 0010 | vvp: add +notimingchecks to turn timing checks off |
+| 0011 | vvp: connect UDP inputs directly to the net of the UDP |
+| 0012 | sdf: report an unappliable negative HOLD as a warning |
+| 0013 | vvp: report the time of timing violations exactly |
+| 0014 | vvp: add the pin times to violations of shifted timing checks |
+| 0015 | Support pulse limits of module paths and INTERCONNECT delays |
+| 0016 | sdf: do not leave timing checks weaker than requested |
+| 0017 | docs: say when pulse limits apply |
+| 0018 | sdf: add -sdf-exact for exact signed timing limits |
+| 0019 | vvp: evaluate module path conditions only when a path needs them |
+| 0020 | sdf: find the index of a scope with a hash table |
+| 0021 | vvp: keep the symbol tables in hash tables |
+| 0022 | vvp: allocate the events of path delays from a pool |
+| 0023 | vvp: find near event times with an index |
+| 0024 | vvp: link nets with many module paths in constant time |
+| 0025 | vvp: share the inputs of module path conditions |
+| 0026 | vvp: connect module paths with the same source only once |
+
+The old queue's list, for the record:
 
 | Patch | Commit | Upstream PR |
 |---|---|---|
 | 0001 sdf: index scope children by name during annotation | `d366a99d7a26` | [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131) (closed) |
 | 0002 vvp: avoid heap allocations in module path and INTERCONNECT events | `9f046860c77b` | [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131) (closed) |
-| 0003 elab: implement simple module path conditions as one UDP | `b2f7d1380967` | none |
+| 0003 elab: implement simple module path conditions as one UDP (the faulty patch) | `b2f7d1380967` | none |
 | 0004 vvp: compile $realtime without arguments to an instruction | `d84d8915d3e7` | none |
 | 0005 vvp: look up timing check terminals once | `ec756f966449` | none |
 | 0006 vvp: get a filter's signal value without dynamic_cast | `b189266c8ec6` | none |

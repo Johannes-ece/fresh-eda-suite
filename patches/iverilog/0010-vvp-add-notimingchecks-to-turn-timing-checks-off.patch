@@ -1,9 +1,7 @@
-From d77a406d2c306eb23368794cc19914bf19fa5379 Mon Sep 17 00:00:00 2001
+From 0186a3e92c8529cdf984bbb8fbed42e343e03c9c Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 21:44:07 +0000
-Subject: [PATCH 11/19] vvp: add +notimingchecks to turn timing checks off
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 10/26] vvp: add +notimingchecks to turn timing checks off
 
 +notimingchecks turns all timing checks off for a run.
 +notimingchecks=<pattern> does so only for the instances whose
@@ -449,6 +447,3 @@ index 8da9ef816..b8fc758b8 100644
  .TP 8
  .B -compatible
  This extended argument enables improved compatibility with other
--- 
-2.43.0
-

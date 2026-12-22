@@ -1,9 +1,7 @@
-From ec756f9664498fb98cb741dd735711abe8969e98 Mon Sep 17 00:00:00 2001
+From 45ffaa8d16bdd1ca61190b8fc6640b0fcb0230cd Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 16:55:00 +0000
-Subject: [PATCH 05/19] vvp: look up timing check terminals once
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 04/26] vvp: look up timing check terminals once
 
 The two-event, $recrem and $setuphold checks cast their reference and
 data handles to signals on every delivered value, only to compare the
@@ -128,6 +126,3 @@ index 3fca89389..152910f8e 100644
        friend class __vpiTchkSetupHold;
        bool approximate_qualified_hold();
        friend class vvp_fun_tchk_delay;
--- 
-2.43.0
-

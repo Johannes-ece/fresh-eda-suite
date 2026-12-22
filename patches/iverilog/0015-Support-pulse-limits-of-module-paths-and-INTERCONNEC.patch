@@ -1,10 +1,8 @@
-From d3b16485f65c0ddd5ab00b8de17d85c8bbb2f01f Mon Sep 17 00:00:00 2001
+From 3b4505f238fe5ac1721234916e16cfe090353342 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 22:42:10 +0000
-Subject: [PATCH 16/19] Support pulse limits of module paths and INTERCONNECT
+Subject: [PATCH 15/26] Support pulse limits of module paths and INTERCONNECT
  delays
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
 
 PATHPULSE$ specparams and the SDF entries PATHPULSE and PATHPULSEPERCENT
 were parsed and ignored without a word, so every pulse shorter than the
@@ -169,10 +167,10 @@ index 72547c961..2ba693f80 100644
  	// Condition expression, if present.
        bool conditional;
 diff --git a/elaborate.cc b/elaborate.cc
-index 2d6bcb1fe..6ce514a94 100644
+index 43b4832c4..9d389dd8a 100644
 --- a/elaborate.cc
 +++ b/elaborate.cc
-@@ -8347,7 +8347,61 @@ static bool constant_packed_bit(Design*des, NetScope*scope, const name_component
+@@ -8195,7 +8195,61 @@ static bool constant_packed_bit(Design*des, NetScope*scope, const name_component
        return true;
  }
  
@@ -235,7 +233,7 @@ index 2d6bcb1fe..6ce514a94 100644
  {
        uint64_t delay_value[12];
        unsigned ndelays = 0;
-@@ -8402,6 +8456,10 @@ void PSpecPath::elaborate(Design*des, NetScope*scope) const
+@@ -8250,6 +8304,10 @@ void PSpecPath::elaborate(Design*des, NetScope*scope) const
  	    break;
        }
  
@@ -246,7 +244,7 @@ index 2d6bcb1fe..6ce514a94 100644
        NetNet*condit_sig = 0;
        if (conditional && condition) {
  
-@@ -8502,6 +8560,8 @@ void PSpecPath::elaborate(Design*des, NetScope*scope) const
+@@ -8348,6 +8406,8 @@ void PSpecPath::elaborate(Design*des, NetScope*scope) const
  		  if (edge <= 0) path->set_negedge();
  	    }
  
@@ -255,7 +253,7 @@ index 2d6bcb1fe..6ce514a94 100644
  	    switch (ndelays) {
  		case 12:
  		  path->set_delays(delay_value[0],  delay_value[1],
-@@ -9593,7 +9653,7 @@ bool Module::elaborate(Design*des, NetScope*scope) const
+@@ -9439,7 +9499,7 @@ bool Module::elaborate(Design*des, NetScope*scope) const
  	    result_flag &= elaborate_behaviors_(des, scope);
  
  	      // Elaborate the specify paths of the module.
@@ -2753,6 +2751,3 @@ index b8fc758b8..a36ea888c 100644
  .TP 8
  .B +notimingchecks\fR[\fB=\fIpattern\fR]
  Turn off all timing checks, or those in the instances whose hierarchical
--- 
-2.43.0
-

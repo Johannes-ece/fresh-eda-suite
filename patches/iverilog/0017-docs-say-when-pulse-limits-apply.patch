@@ -1,9 +1,7 @@
-From b9ebe3e720390e331f7e3b93038d6642f0ee90f1 Mon Sep 17 00:00:00 2001
+From 11ac398397de1a2a21cd9793b07bf225eeee5140 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 22:48:53 +0000
-Subject: [PATCH 18/19] docs: say when pulse limits apply
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 17/26] docs: say when pulse limits apply
 
 ---
  Documentation/usage/vvp_flags.rst | 10 +++++++---
@@ -31,6 +29,3 @@ index fa09f663c..496d62c07 100644
  ``pulsestyle_ondetect`` and ``showcancelled`` declarations are ignored.
  
  Timing Checks
--- 
-2.43.0
-

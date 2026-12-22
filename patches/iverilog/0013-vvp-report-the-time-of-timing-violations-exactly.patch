@@ -1,9 +1,7 @@
-From b104e05bb1729f873504aadeddb2a98f965d0368 Mon Sep 17 00:00:00 2001
+From 2be72462bebad606a52773687f83dcce6115dabd Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 22:26:44 +0000
-Subject: [PATCH 14/19] vvp: report the time of timing violations exactly
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 13/26] vvp: report the time of timing violations exactly
 
 The time was printed with %g, which keeps six digits, too coarse to find a
 late violation in a waveform. Print up to 15 digits.
@@ -138,6 +136,3 @@ index 4aa4ec550..ce619de55 100644
                   "interval=%g limit=%g, %s:%u, scope=%s\n",
                   setup ? "setup" : "hold",
                   vpip_time_to_scaled_real(now, scope),
--- 
-2.43.0
-

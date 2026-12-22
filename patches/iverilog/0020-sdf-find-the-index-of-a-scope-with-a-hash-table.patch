@@ -1,0 +1,111 @@
+From 93a82d4a991fe391b5a079731257817c61c1b5a6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:15:43 +0000
+Subject: [PATCH 20/26] sdf: find the index of a scope with a hash table
+
+There is one index for each scope that was searched, and they were in a
+list. In a design with many small scopes this list was longer than the
+lists of children that the indexes replace.
+---
+ vpi/sys_sdf.c | 63 ++++++++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 47 insertions(+), 16 deletions(-)
+
+diff --git a/vpi/sys_sdf.c b/vpi/sys_sdf.c
+index 63bad868c..5b3797d3a 100644
+--- a/vpi/sys_sdf.c
++++ b/vpi/sys_sdf.c
+@@ -156,9 +156,38 @@ struct scope_index_s {
+       size_t mask;            /* table size - 1, table size is a power of 2 */
+       char**names;
+       vpiHandle*items;
+-      struct scope_index_s*next;
+ };
+-static struct scope_index_s*scope_indexes;
++
++/* The indexes, in a hash table by scope and type. */
++static struct scope_index_s**scope_indexes;
++static size_t scope_index_count, scope_index_size; /* The size is a power of 2. */
++
++static struct scope_index_s** scope_index_slot(vpiHandle scope, int type)
++{
++      size_t hash = ((size_t)scope >> 4) * 2654435761u + (size_t)type;
++      hash ^= hash >> 15;
++      size_t slot = hash & (scope_index_size - 1);
++      while (scope_indexes[slot] && (scope_indexes[slot]->scope != scope ||
++				     scope_indexes[slot]->type != type))
++	    slot = (slot + 1) & (scope_index_size - 1);
++      return scope_indexes + slot;
++}
++
++static void add_scope_index(struct scope_index_s*index)
++{
++      if (2 * scope_index_count >= scope_index_size) {
++	    struct scope_index_s**old = scope_indexes;
++	    size_t old_size = scope_index_size;
++	    scope_index_size = old_size ? 2 * old_size : 64;
++	    scope_indexes = calloc(scope_index_size, sizeof *scope_indexes);
++	    for (size_t idx = 0; idx < old_size; idx += 1)
++		  if (old[idx])
++			*scope_index_slot(old[idx]->scope, old[idx]->type) = old[idx];
++	    free(old);
++      }
++      *scope_index_slot(index->scope, index->type) = index;
++      scope_index_count += 1;
++}
+ 
+ static size_t scope_name_hash(const char*name)
+ {
+@@ -188,7 +217,7 @@ static struct scope_index_s* build_scope_index(vpiHandle scope, int type)
+ 	    }
+       }
+ 
+-      size_t size = 16;
++      size_t size = 4;
+       while (size < 2 * count) size *= 2;
+       index->mask = size - 1;
+       index->names = calloc(size, sizeof *index->names);
+@@ -206,29 +235,31 @@ static struct scope_index_s* build_scope_index(vpiHandle scope, int type)
+       }
+       free(children);
+ 
+-      index->next = scope_indexes;
+-      scope_indexes = index;
++      add_scope_index(index);
+       return index;
+ }
+ 
+ static void free_scope_indexes(void)
+ {
+-      while (scope_indexes) {
+-	    struct scope_index_s*next = scope_indexes->next;
+-	    for (size_t idx = 0; idx <= scope_indexes->mask; idx += 1)
+-		  free(scope_indexes->names[idx]);
+-	    free(scope_indexes->names);
+-	    free(scope_indexes->items);
+-	    free(scope_indexes);
+-	    scope_indexes = next;
++      for (size_t cur = 0; cur < scope_index_size; cur += 1) {
++	    struct scope_index_s*index = scope_indexes[cur];
++	    if (!index) continue;
++	    for (size_t idx = 0; idx <= index->mask; idx += 1)
++		  free(index->names[idx]);
++	    free(index->names);
++	    free(index->items);
++	    free(index);
+       }
++      free(scope_indexes);
++      scope_indexes = NULL;
++      scope_index_count = 0;
++      scope_index_size = 0;
+ }
+ 
+ static vpiHandle find_scope(vpiHandle scope, const char*name, int type)
+ {
+-      struct scope_index_s*index = scope_indexes;
+-      while (index && (index->scope != scope || index->type != type))
+-	    index = index->next;
++      struct scope_index_s*index = 0;
++      if (scope_index_size) index = *scope_index_slot(scope, type);
+       if (!index) index = build_scope_index(scope, type);
+ 
+       size_t slot = scope_name_hash(name) & index->mask;

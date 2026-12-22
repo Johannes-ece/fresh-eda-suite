@@ -1,9 +1,7 @@
-From b10db05ac746bf93296238000df8a20cd0553ec6 Mon Sep 17 00:00:00 2001
+From 963b3915dee6e5be0e3111405116e8069880c6ee Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 21:44:06 +0000
-Subject: [PATCH 08/19] vvp: keep UDP inputs only as table masks
-Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+Subject: [PATCH 07/26] vvp: keep UDP inputs only as table masks
 
 A UDP stored each input twice: as a vector in an array of its own that
 the wide functor base allocates, and as bits of the masks that select the
@@ -79,6 +77,3 @@ index f8ae2551a..8f41b14b7 100644
        void dispatch_real_from_input_(unsigned port, double bit);
  
      private:
--- 
-2.43.0
-

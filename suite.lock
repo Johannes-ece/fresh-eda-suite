@@ -36,28 +36,40 @@ date = "2026-12-20"
 describe = "v13_0-1709-geb2f75a2a"
 licence = "GPL-2.0-or-later"
 recipe = "nixpkgs iverilog, source overridden"
+# The 19-patch queue of claude/sdf-speed-3 (releases tg-bundles-20261221 and -20261222) had a
+# fault in conditional module paths (its patch 0003); this queue replaces it, see
+# patches/README.md.
 patches = [
   "0001-sdf-index-scope-children-by-name-during-annotation.patch",
   "0002-vvp-avoid-heap-allocations-in-module-path-and-INTERC.patch",
-  "0003-elab-implement-simple-module-path-conditions-as-one-.patch",
-  "0004-vvp-compile-realtime-without-arguments-to-an-instruc.patch",
-  "0005-vvp-look-up-timing-check-terminals-once.patch",
-  "0006-vvp-get-a-filter-s-signal-value-without-dynamic_cast.patch",
-  "0007-vvp-look-up-combinational-UDP-outputs-in-a-table.patch",
-  "0008-vvp-keep-UDP-inputs-only-as-table-masks.patch",
-  "0009-vvp-add-short-paths-for-scalar-nets.patch",
-  "0010-vvp-improve-memory-locality-of-large-netlists.patch",
-  "0011-vvp-add-notimingchecks-to-turn-timing-checks-off.patch",
-  "0012-vvp-connect-UDP-inputs-directly-to-the-net-of-the-UD.patch",
-  "0013-sdf-report-an-unappliable-negative-HOLD-as-a-warning.patch",
-  "0014-vvp-report-the-time-of-timing-violations-exactly.patch",
-  "0015-vvp-add-the-pin-times-to-violations-of-shifted-timin.patch",
-  "0016-Support-pulse-limits-of-module-paths-and-INTERCONNEC.patch",
-  "0017-sdf-do-not-leave-timing-checks-weaker-than-requested.patch",
-  "0018-docs-say-when-pulse-limits-apply.patch",
-  "0019-sdf-add-sdf-exact-for-exact-signed-timing-limits.patch",
+  "0003-vvp-compile-realtime-without-arguments-to-an-instruc.patch",
+  "0004-vvp-look-up-timing-check-terminals-once.patch",
+  "0005-vvp-get-a-filter-s-signal-value-without-dynamic_cast.patch",
+  "0006-vvp-look-up-combinational-UDP-outputs-in-a-table.patch",
+  "0007-vvp-keep-UDP-inputs-only-as-table-masks.patch",
+  "0008-vvp-add-short-paths-for-scalar-nets.patch",
+  "0009-vvp-improve-memory-locality-of-large-netlists.patch",
+  "0010-vvp-add-notimingchecks-to-turn-timing-checks-off.patch",
+  "0011-vvp-connect-UDP-inputs-directly-to-the-net-of-the-UD.patch",
+  "0012-sdf-report-an-unappliable-negative-HOLD-as-a-warning.patch",
+  "0013-vvp-report-the-time-of-timing-violations-exactly.patch",
+  "0014-vvp-add-the-pin-times-to-violations-of-shifted-timin.patch",
+  "0015-Support-pulse-limits-of-module-paths-and-INTERCONNEC.patch",
+  "0016-sdf-do-not-leave-timing-checks-weaker-than-requested.patch",
+  "0017-docs-say-when-pulse-limits-apply.patch",
+  "0018-sdf-add-sdf-exact-for-exact-signed-timing-limits.patch",
+  "0019-vvp-evaluate-module-path-conditions-only-when-a-path.patch",
+  "0020-sdf-find-the-index-of-a-scope-with-a-hash-table.patch",
+  "0021-vvp-keep-the-symbol-tables-in-hash-tables.patch",
+  "0022-vvp-allocate-the-events-of-path-delays-from-a-pool.patch",
+  "0023-vvp-find-near-event-times-with-an-index.patch",
+  "0024-vvp-link-nets-with-many-module-paths-in-constant-tim.patch",
+  "0025-vvp-share-the-inputs-of-module-path-conditions.patch",
+  "0026-vvp-connect-module-paths-with-the-same-source-only-o.patch",
 ]
-patch_source = "https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3"
+# The files themselves are the source: their commits are not on a public branch.
+patch_source = "patches/iverilog"
+patch_sha256 = "711be22292db07bf25410e873a112e27111cc9ea3c0361e5561fe1bd645969e5"
 # Patched variant only: build with PGO and LTO (pgo/build_pgo.sh), trained on pgo/gen_gls.py.
 pgo = true
 check = false
