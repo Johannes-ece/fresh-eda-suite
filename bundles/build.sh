@@ -228,6 +228,12 @@ build_boolector() {
   ./configure.sh --prefix "$prefix" --only-lingeling
   make -C build -j"$jobs"
   make -C build install
+  # SymbiYosys replays a btormc counterexample with btorsim (btor2tools), built by the setup
+  # script above but not installed by Boolector.
+  local btorsim
+  btorsim=$(find deps -type f -name btorsim -perm -u+x | head -n 1)
+  test -n "$btorsim"
+  install -m 755 "$btorsim" "$prefix/bin/btorsim"
 }
 
 build_yices() {

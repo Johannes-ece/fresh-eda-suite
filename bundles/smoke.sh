@@ -77,6 +77,7 @@ case $tool in
     check version-eqy eqy --version
     check version-bitwuzla bitwuzla --version
     check version-boolector boolector --version
+    check btorsim sh -c 'command -v btorsim'
     check version-yices yices --version
     check version-yices-smt2 yices-smt2 --version
     check version-z3 z3 --version
