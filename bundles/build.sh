@@ -332,7 +332,10 @@ build_formal() {
     tar -C / -xf "$part"
     echo "joined: $(basename "$part")"
   done
-  dnf_install make gcc-c++ readline-devel libffi-devel tcl-devel zlib-devel
+  # The Yosys part carries its own Python (install_python_shared); the join bundles the
+  # libraries of its modules, so it needs them as the Yosys build had them.
+  dnf_install make gcc-c++ readline-devel libffi-devel tcl-devel zlib-devel \
+    bzip2-devel xz-devel sqlite-devel libuuid-devel openssl-devel
   make -C "$src/sby" install PREFIX="$prefix" YOSYS_RELEASE_VERSION="SBY ${FES_SBY_VERSION:-}"
   make -C "$src/eqy" install PREFIX="$prefix" YOSYS_CONFIG="$prefix/bin/yosys-config" \
     YOSYS_RELEASE_VERSION="EQY ${FES_EQY_VERSION:-}"
