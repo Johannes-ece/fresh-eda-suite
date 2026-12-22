@@ -82,6 +82,10 @@ case $tool in
     check version-z3 z3 --version
     check version-sv2v sv2v --version
     check members cat "$root/share/fes-formal/VERSIONS"
+    # Scripts of the slang plugin builds run unchanged: the empty slang.so loads, and
+    # read_slang is the built-in command.
+    check slang-compat sh -c "yosys -m slang -q -p 'read_slang counter.sv; prep -top counter' &&
+      yosys -q -p 'plugin -i slang; read_slang counter.sv; prep -top counter' && echo loads"
     # Each engine proves the counter's property; with the property planted wrong (count <= 8)
     # each must find the counterexample (SymbiYosys exits 2 and writes FAIL).
     mkdir -p "$work/fault"

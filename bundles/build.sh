@@ -257,7 +257,8 @@ build_sv2v() {
     netbase >/dev/null
   curl -fsSL https://get.haskellstack.org/ | sh >/dev/null
   cd "$src"
-  make
+  # The tree's `make`, with the source mounted from the runner under another owner.
+  stack install --install-ghc --allow-different-user --local-bin-path bin
   mkdir -p "$prefix/bin"
   install -m 755 bin/sv2v "$prefix/bin/sv2v"
 }
@@ -280,6 +281,13 @@ build_formal() {
   # SymbiYosys and EQY import click; both put share/yosys/python3 on their module path. Click
   # 8.1 still runs on Python 3.7 and newer.
   "$python" -m pip install -q --no-compile --target "$prefix/share/yosys/python3" 'click==8.1.8'
+  # Yosys 0.72 has the slang front end built in and no slang.so; scripts written for the plugin
+  # builds (`yosys -m slang`, `plugin -i slang`) stop on the missing file. An empty plugin of
+  # that name lets them run unchanged; read_slang stays the built-in command.
+  mkdir -p /usr/local/src
+  echo '// Empty: read_slang is built into this Yosys.' >/usr/local/src/slang_compat.cc
+  (cd /usr/local/src && "$prefix/bin/yosys-config" --build "$prefix/share/yosys/plugins/slang.so" \
+    slang_compat.cc)
   mkdir -p "$prefix/share/fes-formal"
   echo "${FES_VERSIONS:-}" | tr ',' '\n' >"$prefix/share/fes-formal/VERSIONS"
   cat "$prefix/share/fes-formal/VERSIONS"
