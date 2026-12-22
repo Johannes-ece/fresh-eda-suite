@@ -217,7 +217,8 @@ build_bitwuzla() {
 }
 
 build_boolector() {
-  dnf_install gmp-devel
+  # Its configure links the programs statically by default (needs glibc's static libraries).
+  dnf_install gmp-devel glibc-static
   pip install -q --upgrade cmake
   cd "$src"
   # The tree and its setup scripts ask for CMake 3.3; CMake 4 refuses below 3.5 unless told.
