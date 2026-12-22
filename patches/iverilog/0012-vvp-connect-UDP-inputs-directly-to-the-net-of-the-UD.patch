@@ -1,0 +1,164 @@
+From c5a963c95ff6d013cc672c29cfb9a3d8fa32ff66 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 21:51:32 +0000
+Subject: [PATCH 12/19] vvp: connect UDP inputs directly to the net of the UDP
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
+Every UDP input went through a net and a wide functor of its own before it
+reached the UDP, two more objects to load from memory for each input
+event. The net that carries the UDP output has four unused input ports, so
+connect the first four inputs there. Further inputs still use wide
+functors. The inputs are linked in the same order as before.
+
+A VPI write to a variable driven by a UDP, or by another device of this
+kind, must not reach these ports, so it reports the same error as before.
+---
+ vvp/compile.cc    |  5 +++--
+ vvp/compile.h     |  3 ++-
+ vvp/udp.cc        | 32 ++++++++++++++++++++++++++++----
+ vvp/udp.h         | 14 ++++++++++++++
+ vvp/vpi_signal.cc |  4 ++++
+ 5 files changed, 51 insertions(+), 7 deletions(-)
+
+diff --git a/vvp/compile.cc b/vvp/compile.cc
+index bdecc5df4..ab75f0bf6 100644
+--- a/vvp/compile.cc
++++ b/vvp/compile.cc
+@@ -1679,7 +1679,8 @@ void inputs_connect(vvp_net_t*fdx, unsigned argc, struct symb_s*argv)
+ }
+ 
+ void wide_inputs_connect(vvp_wide_fun_core*core,
+-			 unsigned argc, struct symb_s*argv)
++			 unsigned argc, struct symb_s*argv,
++			 unsigned first_port)
+ {
+ 	/* Create input functors to receive values from the
+ 	   network. These functors pass the data to the core. */
+@@ -1690,7 +1691,7 @@ void wide_inputs_connect(vvp_wide_fun_core*core,
+ 	    if (base+trans > argc)
+ 		  trans = argc - base;
+ 
+-	    vvp_wide_fun_t*cur = new vvp_wide_fun_t(core, base);
++	    vvp_wide_fun_t*cur = new vvp_wide_fun_t(core, first_port+base);
+ 	    vvp_net_t*ptr = new vvp_net_t;
+ 	    ptr->fun = cur;
+ 
+diff --git a/vvp/compile.h b/vvp/compile.h
+index bca236f16..4814bb136 100644
+--- a/vvp/compile.h
++++ b/vvp/compile.h
+@@ -82,7 +82,8 @@ extern void input_connect(vvp_net_t*fdx, unsigned port, char*label);
+  * the vvp_wide_fun_core object passed in.
+  */
+ extern void wide_inputs_connect(vvp_wide_fun_core*core,
+-				unsigned argc, struct symb_s*argv);
++				unsigned argc, struct symb_s*argv,
++				unsigned first_port =0);
+ 
+ extern vvp_net_t* vvp_net_lookup(const char*label);
+ extern vpiHandle vvp_lookup_handle(const char*label);
+diff --git a/vvp/udp.cc b/vvp/udp.cc
+index 4ad682453..bb08a5363 100644
+--- a/vvp/udp.cc
++++ b/vvp/udp.cc
+@@ -978,11 +978,10 @@ void vvp_udp_fun_core::recv_vec4_from_inputs(unsigned)
+  * The input values are kept only as bits of the current_ masks, so do
+  * not also store them as vectors in the base class.
+  */
+-void vvp_udp_fun_core::dispatch_vec4_from_input_(unsigned port,
+-						 const vvp_vector4_t&bit)
++inline void vvp_udp_fun_core::input_(unsigned port, const vvp_vector4_t&bit)
+ {
+ 	/* For now, assume udps are 1-bit wide. */
+-      assert(port < port_count() && bit.size() == 1);
++      assert(bit.size() == 1);
+ 
+       unsigned long mask = 1UL << port;
+ 
+@@ -1016,6 +1015,25 @@ void vvp_udp_fun_core::dispatch_vec4_from_input_(unsigned port,
+       schedule_functor(this);
+ }
+ 
++void vvp_udp_fun_core::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
++				 vvp_context_t)
++{
++      input_(port.port(), bit);
++}
++
++void vvp_udp_fun_core::recv_vec4_pv(vvp_net_ptr_t port, const vvp_vector4_t&bit,
++				    unsigned base, unsigned vwid,
++				    vvp_context_t context)
++{
++      recv_vec4_pv_(port, bit, base, vwid, context);
++}
++
++void vvp_udp_fun_core::dispatch_vec4_from_input_(unsigned port,
++						 const vvp_vector4_t&bit)
++{
++      input_(port, bit);
++}
++
+ 
+ /*
+  * This function is called by the parser in response to a .udp
+@@ -1036,6 +1054,12 @@ void compile_udp_functor(char*label, char*type,
+       define_functor_symbol(label, ptr);
+       free(label);
+ 
+-      wide_inputs_connect(core, argc, argv);
++	// The net of the UDP has four input ports that nothing else uses.
++	// Connect the first inputs directly to it. Only inputs past those
++	// need the extra nets that lead to a wide functor.
++      const unsigned direct = argc < 4 ? argc : 4;
++      inputs_connect(ptr, direct, argv);
++      if (argc > direct)
++	    wide_inputs_connect(core, argc-direct, argv+direct, direct);
+       free(argv);
+ }
+diff --git a/vvp/udp.h b/vvp/udp.h
+index 61276695e..a7bf74d00 100644
+--- a/vvp/udp.h
++++ b/vvp/udp.h
+@@ -237,9 +237,23 @@ class vvp_udp_fun_core  : public vvp_wide_fun_core, private vvp_gen_event_s {
+       vvp_udp_fun_core(vvp_net_t*net, vvp_udp_s*def);
+       ~vvp_udp_fun_core() override;
+ 
++	// The first four inputs arrive at the ports of the UDP's own net,
++	// the others by way of wide functors.
++      void recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
++		     vvp_context_t) override;
++      void recv_vec4_pv(vvp_net_ptr_t port, const vvp_vector4_t&bit,
++			unsigned base, unsigned vwid, vvp_context_t) override;
+       void recv_vec4_from_inputs(unsigned) override;
+ 
++#ifndef CHECK_WITH_VALGRIND
++	// These stay until the end, so keep them close to the nets.
++      static void* operator new(std::size_t size)
++      { return vvp_net_fun_t::operator new(size); }
++      static void operator delete(void*) { }
++#endif
++
+     private:
++      void input_(unsigned port, const vvp_vector4_t&bit);
+       void dispatch_vec4_from_input_(unsigned port, const vvp_vector4_t&bit) override;
+       void run_run() override;
+ 
+diff --git a/vvp/vpi_signal.cc b/vvp/vpi_signal.cc
+index c8f7718b1..f375ad5d9 100644
+--- a/vvp/vpi_signal.cc
++++ b/vvp/vpi_signal.cc
+@@ -1008,6 +1008,10 @@ static vpiHandle signal_put_value(vpiHandle ref, s_vpi_value*vp, int flags)
+ 	    rfp->node->force_vec4(val, mask);
+       } else if (net_flag && !dynamic_cast<vvp_island_port*>(rfp->node->fun)) {
+ 	    rfp->node->send_vec4(val, vthread_get_wt_context());
++      } else if (dynamic_cast<vvp_wide_fun_core*>(rfp->node->fun)) {
++	      // The ports of this device are not for assignments to its
++	      // output variable. Report it like other such devices.
++	    rfp->node->fun->vvp_net_fun_t::recv_vec4(dest, val, vthread_get_wt_context());
+       } else {
+ 	    vvp_send_vec4(dest, val, vthread_get_wt_context());
+       }
+-- 
+2.43.0
+

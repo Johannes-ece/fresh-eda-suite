@@ -1,29 +1,22 @@
-From c0db474daf58134452de25c3e3e134572cf7b78f Mon Sep 17 00:00:00 2001
+From ec756f9664498fb98cb741dd735711abe8969e98 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 16:55:00 +0000
-Subject: [PATCH 5/7] vvp: look up timing check terminals once
+Subject: [PATCH 05/19] vvp: look up timing check terminals once
 Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
 
 The two-event, $recrem and $setuphold checks cast their reference and
 data handles to signals on every delivered value, only to compare the
 signals' nets. The handles do not change after compile, so look the
 signal objects up once and keep them. The nets are still read from the
 signals each time, as SDF annotation can move them.
-
-The gain is too small to measure reliably on a noisy machine (the
-casts were about 3% of samples in a gate-level profile). Output of a
-gate-level SDF replay is byte-identical with and without this change.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
 ---
  vvp/tchk.cc | 21 +++++++++++++++------
  vvp/tchk.h  | 21 +++++++++++++++++++++
  2 files changed, 36 insertions(+), 6 deletions(-)
 
 diff --git a/vvp/tchk.cc b/vvp/tchk.cc
-index 0034ddbf..f0279001 100644
+index 0034ddbf1..f02790016 100644
 --- a/vvp/tchk.cc
 +++ b/vvp/tchk.cc
 @@ -223,6 +223,12 @@ static bool tchk_event_matches(int selected_edge, vvp_bit4_t before,
@@ -76,7 +69,7 @@ index 0034ddbf..f0279001 100644
  
        // With zero transport an alias has one physical delivery for both
 diff --git a/vvp/tchk.h b/vvp/tchk.h
-index 3fca8938..152910f8 100644
+index 3fca89389..152910f8e 100644
 --- a/vvp/tchk.h
 +++ b/vvp/tchk.h
 @@ -25,6 +25,8 @@

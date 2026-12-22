@@ -1,0 +1,309 @@
+From deac179d8b4deaefe1d44c8400e55a314705db80 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 21:44:07 +0000
+Subject: [PATCH 09/19] vvp: add short paths for scalar nets
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
+In gate-level simulation nearly all values are one bit wide. Do the
+common work for them without going through the general code:
+
+- compare and initialize vectors of up to a word inline
+- filter a scalar that was never forced without the force mask code, and
+  without building a vector8 for strength aware nets
+- skip the call that runs VPI callbacks when there are none
+- work out the one module path delay that the edge needs, not all 12
+- keep the module path source fields that change with each event, and
+  the time and link of a time slot, next to each other
+
+The order of events does not change.
+---
+ vvp/delay.cc           | 39 +++++++++++++++++++++++++--------------
+ vvp/delay.h            |  5 +++--
+ vvp/schedule.cc        |  4 ++--
+ vvp/vpi_callback.cc    |  2 +-
+ vvp/vvp_net.cc         |  4 ++--
+ vvp/vvp_net.h          | 22 ++++++++++++++++++++--
+ vvp/vvp_net_sig.cc     | 23 +++++++++++++++++++++++
+ vvp/vvp_vpi_callback.h |  5 ++++-
+ 8 files changed, 80 insertions(+), 24 deletions(-)
+
+diff --git a/vvp/delay.cc b/vvp/delay.cc
+index 18bf911b7..11b299076 100644
+--- a/vvp/delay.cc
++++ b/vvp/delay.cc
+@@ -814,8 +814,7 @@ void vvp_fun_modpath::add_modpath_src(vvp_fun_modpath_src*that, bool ifnone,
+       }
+ }
+ 
+-static vvp_time64_t delay_from_edge(vvp_bit4_t a, vvp_bit4_t b,
+-                                           vvp_time64_t const array[12])
++static delay_edge_t delay_edge_index(vvp_bit4_t a, vvp_bit4_t b)
+ {
+       typedef delay_edge_t bit4_table4[4];
+       static const bit4_table4 edge_table[4] = {
+@@ -825,7 +824,13 @@ static vvp_time64_t delay_from_edge(vvp_bit4_t a, vvp_bit4_t b,
+ 	    { DELAY_EDGE_x0, DELAY_EDGE_x1, DELAY_EDGE_xz, DELAY_EDGE_x0 }
+       };
+ 
+-      return array[ edge_table[a][b] ];
++      return edge_table[a][b];
++}
++
++static vvp_time64_t delay_from_edge(vvp_bit4_t a, vvp_bit4_t b,
++                                    vvp_time64_t const array[12])
++{
++      return array[ delay_edge_index(a, b) ];
+ }
+ 
+ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+@@ -910,12 +915,28 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+ 	    return;
+       }
+ 
++	/* A scalar needs only the delay for its own edge, so do not
++	   work out the minimum of all 12. */
++      if (scalar_) {
++	    const delay_edge_t edge = delay_edge_index(cur_vec4_.value(0), bit.value(0));
++	    const vvp_time64_t now = schedule_simtime();
++	    vvp_time64_t use_delay = ~vvp_time64_t(0);
++	    vvp_time64_t limit = ~vvp_time64_t(0);
++	    for (const auto*src : candidate_list) {
++		  const vvp_time64_t delay = src->delay_[edge];
++		  const vvp_time64_t at = src->wake_time_ + delay;
++		  limit = std::min(limit, delay);
++		  use_delay = std::min(use_delay, at <= now ? 0 : at - now);
++	    }
++	    scalar_request_(bit.value(0), use_delay, limit);
++	    return;
++      }
++
+ 	/* Now given that we have a list of candidate delays, find for
+ 	   each if the 12 numbers the minimum from all the
+ 	   candidates. This minimum set becomes the chosen delay to
+ 	   use. */
+       vvp_time64_t out_at[12];
+-      vvp_time64_t full_delay[12];
+       vvp_time64_t now = schedule_simtime();
+ 
+       typedef std::vector<vvp_fun_modpath_src*>::const_iterator iter_t;
+@@ -924,7 +945,6 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+       const vvp_fun_modpath_src*src = *cur;
+ 
+       for (unsigned idx = 0 ;  idx < 12 ;  idx += 1) {
+-	    full_delay[idx] = src->delay_[idx];
+ 	    out_at[idx] = src->wake_time_ + src->delay_[idx];
+ 	    if (out_at[idx] <= now)
+ 		  out_at[idx] = 0;
+@@ -935,8 +955,6 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+       for (++ cur ; cur != candidate_list.end() ; ++ cur ) {
+ 	    src = *cur;
+ 	    for (unsigned idx = 0 ;  idx < 12 ;  idx += 1) {
+-		  if (src->delay_[idx] < full_delay[idx])
+-			full_delay[idx] = src->delay_[idx];
+ 		  vvp_time64_t tmp = src->wake_time_ + src->delay_[idx];
+ 		  if (tmp <= now)
+ 			tmp = 0;
+@@ -952,13 +970,6 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+ 					       bit.value(0),
+ 					       out_at);
+ 
+-      if (scalar_) {
+-	    vvp_time64_t limit = delay_from_edge(cur_vec4_.value(0),
+-					        bit.value(0), full_delay);
+-	    scalar_request_(bit.value(0), use_delay, limit);
+-	    return;
+-      }
+-
+ 	/* FIXME: This bases the edge delay on only the least
+ 	   bit. This is WRONG! I need to find all the possible delays,
+ 	   and schedule an event for each partial change. Hard! */
+diff --git a/vvp/delay.h b/vvp/delay.h
+index 16e1dd499..b37860945 100644
+--- a/vvp/delay.h
++++ b/vvp/delay.h
+@@ -221,8 +221,6 @@ class vvp_fun_modpath_src  : public vvp_net_fun_t {
+       void put_delay12(const vvp_time64_t in[12]);
+ 
+     private:
+-	// FIXME: Needs to be a 12-value array
+-      vvp_time64_t delay_[12];
+ 	// Used by vvp_fun_modpath to keep a list of modpath_src objects.
+       vvp_fun_modpath_src*next_;
+       const __vpiModPathTerm*input_;
+@@ -230,6 +228,9 @@ class vvp_fun_modpath_src  : public vvp_net_fun_t {
+       vvp_time64_t wake_time_;
+       bool condition_flag_;
+       bool waiting_for_edge_;
++	// Keep the state that changes with every input event together,
++	// ahead of the delays.
++      vvp_time64_t delay_[12];
+ 
+     private:
+       vvp_fun_modpath_src(const vvp_fun_modpath_src&);
+diff --git a/vvp/schedule.cc b/vvp/schedule.cc
+index 91c533848..acf54401c 100644
+--- a/vvp/schedule.cc
++++ b/vvp/schedule.cc
+@@ -87,6 +87,8 @@ struct event_time_s {
+ 	    next = NULL;
+       }
+       vvp_time64_t delay;
++	// Next to the delay, as finding a time follows just these two.
++      struct event_time_s*next;
+ 
+       struct event_s*start;
+       struct event_s*active;
+@@ -96,8 +98,6 @@ struct event_time_s {
+       struct event_s*rosync;
+       struct event_s*del_thr;
+ 
+-      struct event_time_s*next;
+-
+       static void* operator new (size_t);
+       static void operator delete(void*obj, size_t s);
+ };
+diff --git a/vvp/vpi_callback.cc b/vvp/vpi_callback.cc
+index 9c1cbed3d..7bffbe0b3 100644
+--- a/vvp/vpi_callback.cc
++++ b/vvp/vpi_callback.cc
+@@ -934,7 +934,7 @@ void vvp_vpi_callback::clear_all_callbacks()
+  * callback function. If the cb_rtn pointer is nil, then the object
+  * has been marked for deletion. Free it.
+  */
+-void vvp_vpi_callback::run_vpi_callbacks()
++void vvp_vpi_callback::run_vpi_callbacks_()
+ {
+       struct __vpi_array_word*array_word = array_words_;
+       while (array_word) {
+diff --git a/vvp/vvp_net.cc b/vvp/vvp_net.cc
+index 3a8973e8e..9e5e99471 100644
+--- a/vvp/vvp_net.cc
++++ b/vvp/vvp_net.cc
+@@ -747,7 +747,7 @@ void vvp_vector4_t::copy_inverted_from_(const vvp_vector4_t&that)
+ }
+ 
+ /* Make sure to set size_ before calling this routine. */
+-void vvp_vector4_t::allocate_words_(unsigned long inita, unsigned long initb)
++void vvp_vector4_t::allocate_big_words_(unsigned long inita, unsigned long initb)
+ {
+       if (size_ > BITS_PER_WORD) {
+ 	    unsigned cnt = words_for_bits_(size_);
+@@ -1716,7 +1716,7 @@ void vvp_vector4_t::mul(const vvp_vector4_t&that)
+ 
+ }
+ 
+-bool vvp_vector4_t::eeq(const vvp_vector4_t&that) const
++bool vvp_vector4_t::eeq_big_(const vvp_vector4_t&that) const
+ {
+       if (size_ != that.size_)
+ 	    return false;
+diff --git a/vvp/vvp_net.h b/vvp/vvp_net.h
+index 8f41b14b7..7157c275a 100644
+--- a/vvp/vvp_net.h
++++ b/vvp/vvp_net.h
+@@ -302,7 +302,13 @@ class vvp_vector4_t {
+       void mul(const vvp_vector4_t&that);
+ 
+ 	// Test that the vectors are exactly equal
+-      bool eeq(const vvp_vector4_t&that) const;
++      bool eeq(const vvp_vector4_t&that) const
++      {
++	    if (size_ >= BITS_PER_WORD) return eeq_big_(that);
++	    if (size_ != that.size_) return false;
++	    return (((abits_val_ ^ that.abits_val_) | (bbits_val_ ^ that.bbits_val_))
++		    & ((1UL << size_) - 1)) == 0;
++      }
+ 
+ 	// Test that the vectors are equal, with xz comparing as equal.
+       bool eq_xz(const vvp_vector4_t&that) const;
+@@ -367,7 +373,17 @@ class vvp_vector4_t {
+       void copy_from_big_(const vvp_vector4_t&that);
+       void copy_inverted_from_(const vvp_vector4_t&that);
+ 
+-      void allocate_words_(unsigned long inita, unsigned long initb);
++      void allocate_words_(unsigned long inita, unsigned long initb)
++      {
++	    if (size_ > BITS_PER_WORD) {
++		  allocate_big_words_(inita, initb);
++	    } else {
++		  abits_val_ = inita;
++		  bbits_val_ = initb;
++	    }
++      }
++      void allocate_big_words_(unsigned long inita, unsigned long initb);
++      bool eeq_big_(const vvp_vector4_t&that) const;
+ 
+ 	// Values in the vvp_vector4_t are stored split across two
+ 	// arrays. For each bit in the vector, there is an abit and a
+@@ -1368,6 +1384,8 @@ class vvp_net_fil_t  : public vvp_vpi_callback {
+ 	// Test bits of the filter force mask;
+       bool test_force_mask(unsigned bit) const;
+       bool test_force_mask_is_zero() const;
++	// True if no bit of this net was ever forced.
++      bool never_forced() const { return force_mask_.size() == 0; }
+ 
+ 	// This template method is used by derived classes to process
+ 	// the val through the force mask. The force value is the
+diff --git a/vvp/vvp_net_sig.cc b/vvp/vvp_net_sig.cc
+index c3b917853..0272964a0 100644
+--- a/vvp/vvp_net_sig.cc
++++ b/vvp/vvp_net_sig.cc
+@@ -1084,6 +1084,17 @@ vvp_wire_vec4::vvp_wire_vec4(unsigned wid, vvp_bit4_t init)
+ vvp_net_fil_t::prop_t vvp_wire_vec4::filter_vec4(const vvp_vector4_t&bit, vvp_vector4_t&rep,
+ 						 unsigned base, unsigned vwid)
+ {
++	// The usual case for a gate level net: a complete scalar that
++	// was never forced. This does the same as the general code.
++      if (vwid == 1 && base == 0 && bit.size() == 1 &&
++	  bits4_.size() == 1 && never_forced()) {
++	    if (bits4_.eeq(bit) && !needs_init_) return STOP;
++	    bits4_ = bit;
++	    needs_init_ = false;
++	    run_vpi_callbacks();
++	    return PROP;
++      }
++
+ 	// Special case! the input bit is 0 wid. Interpret this as a
+ 	// vector of BIT4_X to match the width of the bits4_ vector.
+ 	// FIXME! This is a hack to work around some buggy gate
+@@ -1274,6 +1285,18 @@ vvp_net_fil_t::prop_t vvp_wire_vec8::filter_vec4(const vvp_vector4_t&bit,
+       assert(0 == base);
+       assert(bits8_.size() == vwid);
+       assert(bits8_.size() == bit.size());
++
++	// The usual case for a gate level port: a scalar that was never
++	// forced. This does the same as the general code.
++      if (vwid == 1 && never_forced()) {
++	    const vvp_scalar_t val (bit.value(0), 6, 6);
++	    if (bits8_.value(0).eeq(val) && !needs_init_) return STOP;
++	    bits8_.set_bit(0, val);
++	    needs_init_ = false;
++	    run_vpi_callbacks();
++	    return PROP;
++      }
++
+ 	// QUESTION: Is it really correct to propagate a vec4 if this
+ 	// is a vec8 node? In fact, it is really possible for a vec4
+ 	// value to get through to a vec8 filter?
+diff --git a/vvp/vvp_vpi_callback.h b/vvp/vvp_vpi_callback.h
+index b263c2deb..8c10a38f5 100644
+--- a/vvp/vvp_vpi_callback.h
++++ b/vvp/vvp_vpi_callback.h
+@@ -53,9 +53,12 @@ class vvp_vpi_callback {
+     protected:
+ 	// Derived classes call this method to indicate that it is
+ 	// time to call the callback.
+-      void run_vpi_callbacks();
++      void run_vpi_callbacks()
++      { if (array_words_ || vpi_callbacks_) run_vpi_callbacks_(); }
+ 
+     private:
++      void run_vpi_callbacks_();
++
+       value_callback*vpi_callbacks_;
+       struct __vpi_array_word*array_words_;
+ };
+-- 
+2.43.0
+

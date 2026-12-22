@@ -37,6 +37,10 @@ case $tool in
     check vvp-version vvp -V
     check sdf sh -c 'cd sdf && iverilog -g2005 -gspecify -ginterconnect -Ttyp -o t.vvp tb.v top.v \
       cells.v && vvp -n t.vvp | tee t.out && grep -q "^SDF_OK" t.out && grep SDF_OK t.out'
+    # The bundle is the patched Icarus: vvp takes -sdf-exact, and with -sdf-info the annotator
+    # reports the exact-limits pass, which only runs with that option.
+    check sdf-exact sh -c 'cd sdf && vvp -n t.vvp -sdf-exact -sdf-info > e.out 2>&1;
+      grep -q "^SDF_OK" e.out && grep "use the exact limits" e.out'
     if [ -n "${FES_GLS:-}" ]; then
       check gls sh -c "cp $FES_GLS/* . && iverilog -g2012 -gspecify -ginterconnect -Ttyp \
         -o g.vvp tb.v netlist.v cells.v && vvp -n g.vvp | grep GLS_CHECKSUM"

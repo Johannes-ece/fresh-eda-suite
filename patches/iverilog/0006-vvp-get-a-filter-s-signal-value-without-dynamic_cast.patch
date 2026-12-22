@@ -1,26 +1,19 @@
-From 56f7990fd3d491c221b63c09f50d7e84694bcf96 Mon Sep 17 00:00:00 2001
+From b189266c8ec6135bd647381db5c357a7656746b3 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 17:31:52 +0000
-Subject: [PATCH 6/7] vvp: get a filter's signal value without dynamic_cast
+Subject: [PATCH 06/19] vvp: get a filter's signal value without dynamic_cast
 Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
 
 Reading a signal from a thread (%load/vec4, %load/real and others) and
 from VPI cast the net's filter to vvp_signal_value with dynamic_cast.
 The two classes are sibling bases, so this is a cross cast, the most
-expensive kind: in a gate-level profile it took about 540 instructions
-per call.
+expensive kind.
 
 Give vvp_net_fil_t a virtual as_signal_value() that the two filter
 classes that are also signal values override, and use it through
-vvp_signal_value_of() at all 30 places that did the cast. A filter
+vvp_signal_value_of() at all places that did the cast. A filter
 that is not a signal value still gives a null pointer.
-
-On a gate-level SDF replay this saves about 12% of the CPU time
-(three runs each); the output and log are byte-identical.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
 ---
  vvp/array.cc       |  6 +++---
  vvp/delay.cc       |  2 +-
@@ -36,7 +29,7 @@ Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
  11 files changed, 44 insertions(+), 30 deletions(-)
 
 diff --git a/vvp/array.cc b/vvp/array.cc
-index e3da1394..8f2518e6 100644
+index e3da13945..8f2518e6e 100644
 --- a/vvp/array.cc
 +++ b/vvp/array.cc
 @@ -735,7 +735,7 @@ vvp_vector4_t __vpiArray::get_word(unsigned address)
@@ -67,7 +60,7 @@ index e3da1394..8f2518e6 100644
  
        double val = sig->real_value();
 diff --git a/vvp/delay.cc b/vvp/delay.cc
-index 144a4068..18bf911b 100644
+index 144a40688..18bf911b7 100644
 --- a/vvp/delay.cc
 +++ b/vvp/delay.cc
 @@ -2132,7 +2132,7 @@ static bool intermodpath_receiver_path(vvp_net_t*driver, unsigned base,
@@ -80,7 +73,7 @@ index 144a4068..18bf911b 100644
                          const auto*wire = dynamic_cast<vvp_wire_base*>(dst->fil);
                          if (wire) {
 diff --git a/vvp/schedule.cc b/vvp/schedule.cc
-index 992f578b..91c53384 100644
+index 992f578bc..91c533848 100644
 --- a/vvp/schedule.cc
 +++ b/vvp/schedule.cc
 @@ -413,7 +413,7 @@ void force_vector4_event_s::run_run(void)
@@ -93,7 +86,7 @@ index 992f578b..91c53384 100644
        sig->vec4_value(tmp);
  
 diff --git a/vvp/tchk.cc b/vvp/tchk.cc
-index f0279001..4aa4ec55 100644
+index f02790016..4aa4ec550 100644
 --- a/vvp/tchk.cc
 +++ b/vvp/tchk.cc
 @@ -101,7 +101,7 @@ static void notify_timing_violation(vpiHandle check, vpiHandle notifier_handle)
@@ -106,7 +99,7 @@ index f0279001..4aa4ec55 100644
              vvp_vector4_t old;
              signal->vec4_value(old);
 diff --git a/vvp/vpi_real.cc b/vvp/vpi_real.cc
-index ced8c7f3..6d669500 100644
+index ced8c7f3d..6d6695007 100644
 --- a/vvp/vpi_real.cc
 +++ b/vvp/vpi_real.cc
 @@ -120,7 +120,7 @@ static void real_var_get_value(vpiHandle ref, s_vpi_value*vp)
@@ -119,7 +112,7 @@ index ced8c7f3..6d669500 100644
        fil->get_signal_value(vp);
  }
 diff --git a/vvp/vpi_signal.cc b/vvp/vpi_signal.cc
-index 9e1989ef..c8f7718b 100644
+index 9e1989ef8..c8f7718b1 100644
 --- a/vvp/vpi_signal.cc
 +++ b/vvp/vpi_signal.cc
 @@ -754,7 +754,7 @@ void __vpiSignal::get_bit_value(const struct __vpiBit*bit, p_vpi_value vp)
@@ -159,7 +152,7 @@ index 9e1989ef..c8f7718b 100644
  
        unsigned sig_size = sig->value_size();
 diff --git a/vvp/vthread.cc b/vvp/vthread.cc
-index f251b346..ae1812da 100644
+index f251b3468..ae1812dad 100644
 --- a/vvp/vthread.cc
 +++ b/vvp/vthread.cc
 @@ -1513,7 +1513,7 @@ bool of_ASSIGN_VEC4_OFF_D(vthread_t thr, vvp_code_t cp)
@@ -316,7 +309,7 @@ index f251b346..ae1812da 100644
  		  vvp_vector4_t val;
  		  sig->vec4_value(val);
 diff --git a/vvp/vvp_net.h b/vvp/vvp_net.h
-index cf8f58dd..f8ae2551 100644
+index cf8f58dd8..f8ae2551a 100644
 --- a/vvp/vvp_net.h
 +++ b/vvp/vvp_net.h
 @@ -1292,12 +1292,19 @@ class vvp_net_fun_t {
@@ -352,7 +345,7 @@ index cf8f58dd..f8ae2551 100644
  
  /*
 diff --git a/vvp/vvp_net_sig.cc b/vvp/vvp_net_sig.cc
-index df2f3e6f..c3b91785 100644
+index df2f3e6f1..c3b917853 100644
 --- a/vvp/vvp_net_sig.cc
 +++ b/vvp/vvp_net_sig.cc
 @@ -420,7 +420,7 @@ void vvp_var_ref::get_vec4(vvp_vector4_t&val) const
@@ -365,7 +358,7 @@ index df2f3e6f..c3b91785 100644
  
  double vvp_var_ref::get_real() const
 diff --git a/vvp/vvp_net_sig.h b/vvp/vvp_net_sig.h
-index dafc29bc..9d08227c 100644
+index dafc29bc5..9d08227c6 100644
 --- a/vvp/vvp_net_sig.h
 +++ b/vvp/vvp_net_sig.h
 @@ -151,6 +151,7 @@ class vvp_var_ref : public vvp_object {
@@ -385,7 +378,7 @@ index dafc29bc..9d08227c 100644
        ~vvp_wire_base() override;
  
 diff --git a/vvp/words.cc b/vvp/words.cc
-index f419f286..fc648420 100644
+index f419f2863..fc6484205 100644
 --- a/vvp/words.cc
 +++ b/vvp/words.cc
 @@ -201,7 +201,7 @@ void compile_variable(char*label, char*name,

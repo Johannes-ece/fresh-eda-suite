@@ -1,0 +1,454 @@
+From d77a406d2c306eb23368794cc19914bf19fa5379 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 21:44:07 +0000
+Subject: [PATCH 11/19] vvp: add +notimingchecks to turn timing checks off
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
++notimingchecks turns all timing checks off for a run.
++notimingchecks=<pattern> does so only for the instances whose
+hierarchical name matches, and for everything below them. That lets the
+checks stay on in a gate-level simulation while the first flip-flops of
+synchronizers, where violations are expected, do not spread x.
+
+A check that is off gets no events. It reports nothing, does not toggle
+its notifier and takes no run time. Delays and delayed signals are not
+affected. A pattern that matches no instance with a check gives a
+warning.
+---
+ Documentation/usage/vvp_flags.rst             |  22 ++++
+ .../gold/notimingchecks_all-vvp-stdout.gold   |   2 +
+ .../notimingchecks_one-vlog95-vvp-stderr.gold |   1 +
+ .../notimingchecks_one-vlog95-vvp-stdout.gold |   5 +
+ .../gold/notimingchecks_one-vvp-stderr.gold   |   1 +
+ .../gold/notimingchecks_one-vvp-stdout.gold   |   5 +
+ ...notimingchecks_tree-vlog95-vvp-stdout.gold |   4 +
+ .../gold/notimingchecks_tree-vvp-stdout.gold  |   4 +
+ ivtest/ivltests/notimingchecks_instance.v     |  37 ++++++
+ ivtest/regress-vvp.list                       |   3 +
+ ivtest/vvp_tests/notimingchecks_all.json      |   7 ++
+ ivtest/vvp_tests/notimingchecks_one.json      |  10 ++
+ ivtest/vvp_tests/notimingchecks_tree.json     |  10 ++
+ vvp/compile.cc                                | 110 ++++++++++++++++--
+ vvp/tchk.h                                    |   1 +
+ vvp/vvp.man.in                                |   7 ++
+ 16 files changed, 219 insertions(+), 10 deletions(-)
+ create mode 100644 ivtest/gold/notimingchecks_all-vvp-stdout.gold
+ create mode 100644 ivtest/gold/notimingchecks_one-vlog95-vvp-stderr.gold
+ create mode 100644 ivtest/gold/notimingchecks_one-vlog95-vvp-stdout.gold
+ create mode 100644 ivtest/gold/notimingchecks_one-vvp-stderr.gold
+ create mode 100644 ivtest/gold/notimingchecks_one-vvp-stdout.gold
+ create mode 100644 ivtest/gold/notimingchecks_tree-vlog95-vvp-stdout.gold
+ create mode 100644 ivtest/gold/notimingchecks_tree-vvp-stdout.gold
+ create mode 100644 ivtest/ivltests/notimingchecks_instance.v
+ create mode 100644 ivtest/vvp_tests/notimingchecks_all.json
+ create mode 100644 ivtest/vvp_tests/notimingchecks_one.json
+ create mode 100644 ivtest/vvp_tests/notimingchecks_tree.json
+
+diff --git a/Documentation/usage/vvp_flags.rst b/Documentation/usage/vvp_flags.rst
+index f5970ab37..760d49ae3 100644
+--- a/Documentation/usage/vvp_flags.rst
++++ b/Documentation/usage/vvp_flags.rst
+@@ -137,6 +137,28 @@ arguments to control aspects of SDF support.
+ 
+   Print warnings and info messages.
+ 
++Timing Checks
++^^^^^^^^^^^^^
++
++These arguments turn timing checks (``$setuphold``, ``$recrem``, ``$width``
++and so on, compiled with ``-gspecify``) off for one run. A check that is off
++reports no violation, does not toggle its notifier and takes no run time.
++Module path delays and the delayed signals of the checks are not affected.
++
++* +notimingchecks
++
++  Turn all timing checks off.
++
++* +notimingchecks=<pattern>
++
++  Turn the timing checks off in the instances with a matching hierarchical
++  name, and in everything below them. A ``*`` matches any characters,
++  including the dots between names. The argument can be given many times.
++  This is meant for the first flip-flop of a synchronizer, where a violation
++  is expected and should not spread ``x``, while the other checks stay on.
++  For example, ``+notimingchecks=*.u_sync*.ff1``. A pattern that matches no
++  instance with a timing check gives a warning.
++
+ Environment Variables
+ ---------------------
+ 
+diff --git a/ivtest/gold/notimingchecks_all-vvp-stdout.gold b/ivtest/gold/notimingchecks_all-vvp-stdout.gold
+new file mode 100644
+index 000000000..e618cd9d0
+--- /dev/null
++++ b/ivtest/gold/notimingchecks_all-vvp-stdout.gold
+@@ -0,0 +1,2 @@
++setup: ff1=1 ff2=0 reg=1
++width: ff1=1 ff2=1 reg=1
+diff --git a/ivtest/gold/notimingchecks_one-vlog95-vvp-stderr.gold b/ivtest/gold/notimingchecks_one-vlog95-vvp-stderr.gold
+new file mode 100644
+index 000000000..92af99f29
+--- /dev/null
++++ b/ivtest/gold/notimingchecks_one-vlog95-vvp-stderr.gold
+@@ -0,0 +1 @@
++vvp: warning: +notimingchecks=t.nope matches no instance with a timing check.
+diff --git a/ivtest/gold/notimingchecks_one-vlog95-vvp-stdout.gold b/ivtest/gold/notimingchecks_one-vlog95-vvp-stdout.gold
+new file mode 100644
+index 000000000..16dc12c66
+--- /dev/null
++++ b/ivtest/gold/notimingchecks_one-vlog95-vvp-stdout.gold
+@@ -0,0 +1,5 @@
++Timing violation: $setuphold setup at 3.01 (module units), interval=0.01 limit=0.1, work/vlog95.v:68, scope=t.u_reg
++setup: ff1=1 ff2=0 reg=x
++Timing violation: $width at 5.11 (module units), width=0.1 limit=0.2 threshold=0, work/vlog95.v:67, scope=t.u_sync.ff2
++Timing violation: $width at 5.11 (module units), width=0.1 limit=0.2 threshold=0, work/vlog95.v:67, scope=t.u_reg
++width: ff1=1 ff2=x reg=x
+diff --git a/ivtest/gold/notimingchecks_one-vvp-stderr.gold b/ivtest/gold/notimingchecks_one-vvp-stderr.gold
+new file mode 100644
+index 000000000..92af99f29
+--- /dev/null
++++ b/ivtest/gold/notimingchecks_one-vvp-stderr.gold
+@@ -0,0 +1 @@
++vvp: warning: +notimingchecks=t.nope matches no instance with a timing check.
+diff --git a/ivtest/gold/notimingchecks_one-vvp-stdout.gold b/ivtest/gold/notimingchecks_one-vvp-stdout.gold
+new file mode 100644
+index 000000000..b3c721096
+--- /dev/null
++++ b/ivtest/gold/notimingchecks_one-vvp-stdout.gold
+@@ -0,0 +1,5 @@
++Timing violation: $setuphold setup at 3.01 (module units), interval=0.01 limit=0.1, ivltests/notimingchecks_instance.v:13, scope=t.u_reg
++setup: ff1=1 ff2=0 reg=x
++Timing violation: $width at 5.11 (module units), width=0.1 limit=0.2 threshold=0, ivltests/notimingchecks_instance.v:14, scope=t.u_sync.ff2
++Timing violation: $width at 5.11 (module units), width=0.1 limit=0.2 threshold=0, ivltests/notimingchecks_instance.v:14, scope=t.u_reg
++width: ff1=1 ff2=x reg=x
+diff --git a/ivtest/gold/notimingchecks_tree-vlog95-vvp-stdout.gold b/ivtest/gold/notimingchecks_tree-vlog95-vvp-stdout.gold
+new file mode 100644
+index 000000000..08c7a5935
+--- /dev/null
++++ b/ivtest/gold/notimingchecks_tree-vlog95-vvp-stdout.gold
+@@ -0,0 +1,4 @@
++Timing violation: $setuphold setup at 3.01 (module units), interval=0.01 limit=0.1, work/vlog95.v:68, scope=t.u_reg
++setup: ff1=1 ff2=0 reg=x
++Timing violation: $width at 5.11 (module units), width=0.1 limit=0.2 threshold=0, work/vlog95.v:67, scope=t.u_reg
++width: ff1=1 ff2=1 reg=x
+diff --git a/ivtest/gold/notimingchecks_tree-vvp-stdout.gold b/ivtest/gold/notimingchecks_tree-vvp-stdout.gold
+new file mode 100644
+index 000000000..eea918b3a
+--- /dev/null
++++ b/ivtest/gold/notimingchecks_tree-vvp-stdout.gold
+@@ -0,0 +1,4 @@
++Timing violation: $setuphold setup at 3.01 (module units), interval=0.01 limit=0.1, ivltests/notimingchecks_instance.v:13, scope=t.u_reg
++setup: ff1=1 ff2=0 reg=x
++Timing violation: $width at 5.11 (module units), width=0.1 limit=0.2 threshold=0, ivltests/notimingchecks_instance.v:14, scope=t.u_reg
++width: ff1=1 ff2=1 reg=x
+diff --git a/ivtest/ivltests/notimingchecks_instance.v b/ivtest/ivltests/notimingchecks_instance.v
+new file mode 100644
+index 000000000..fd0f6f06b
+--- /dev/null
++++ b/ivtest/ivltests/notimingchecks_instance.v
+@@ -0,0 +1,37 @@
++// Timing checks turned off for one instance with +notimingchecks=<pattern>.
++// D changes 10 ps before the clock at the first synchronizer stage and at
++// an ordinary register. Only the register may report it and become x.
++`timescale 1ns/1ps
++module ff(output Q, input D, input C);
++  reg n, q;
++  wire dD, dC;
++  assign Q = q;
++  always @(posedge dC) q <= dD;
++  always @(n) q <= 1'bx;
++  specify
++    (posedge C => (Q+:D)) = 0.1;
++    $setuphold(posedge C, D, 0.1, 0.05, n,,, dC, dD);
++    $width(posedge C, 0.2, 0, n);
++  endspecify
++endmodule
++
++module sync(output Q, input D, input C);
++  wire m;
++  ff ff1(m, D, C);
++  ff ff2(Q, m, C);
++endmodule
++
++module t;
++  reg D = 0, C = 0;
++  wire q1, q2;
++  sync u_sync(q1, D, C);
++  ff u_reg(q2, D, C);
++  initial begin
++    #1 C = 1; #1 C = 0;
++    #1 D = 1; #0.01 C = 1;
++    #0.5 $display("setup: ff1=%b ff2=%b reg=%b", u_sync.m, q1, q2);
++    #0.5 C = 0; #1 C = 1; #0.1 C = 0;
++    #0.5 $display("width: ff1=%b ff2=%b reg=%b", u_sync.m, q1, q2);
++    $finish(0);
++  end
++endmodule
+diff --git a/ivtest/regress-vvp.list b/ivtest/regress-vvp.list
+index f93916a0c..cc3e677de 100644
+--- a/ivtest/regress-vvp.list
++++ b/ivtest/regress-vvp.list
+@@ -448,6 +448,9 @@ nb_ec_repeat_auto		vvp_tests/nb_ec_repeat_auto.json
+ nba_repeat_wide_count		vvp_tests/nba_repeat_wide_count.json
+ nba_repeat_wide_count_real_array	vvp_tests/nba_repeat_wide_count_real_array.json
+ non-polymorphic-abs		vvp_tests/non-polymorphic-abs.json
++notimingchecks_all		vvp_tests/notimingchecks_all.json
++notimingchecks_one		vvp_tests/notimingchecks_one.json
++notimingchecks_tree		vvp_tests/notimingchecks_tree.json
+ packed_array_lval_oob		vvp_tests/packed_array_lval_oob.json
+ packed_typedef_part_select	vvp_tests/packed_typedef_part_select.json
+ paired_timing_gate_history	vvp_tests/paired_timing_gate_history.json
+diff --git a/ivtest/vvp_tests/notimingchecks_all.json b/ivtest/vvp_tests/notimingchecks_all.json
+new file mode 100644
+index 000000000..6ff8743fa
+--- /dev/null
++++ b/ivtest/vvp_tests/notimingchecks_all.json
+@@ -0,0 +1,7 @@
++{
++    "type": "normal",
++    "source": "notimingchecks_instance.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "t"],
++    "vvp-args-extended": ["+notimingchecks"],
++    "gold": "notimingchecks_all"
++}
+diff --git a/ivtest/vvp_tests/notimingchecks_one.json b/ivtest/vvp_tests/notimingchecks_one.json
+new file mode 100644
+index 000000000..5f9c06abd
+--- /dev/null
++++ b/ivtest/vvp_tests/notimingchecks_one.json
+@@ -0,0 +1,10 @@
++{
++    "type": "normal",
++    "source": "notimingchecks_instance.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "t"],
++    "vvp-args-extended": ["+notimingchecks=*.u_sync.ff1", "+notimingchecks=t.nope"],
++    "gold": "notimingchecks_one",
++    "vlog95": {
++        "gold": "notimingchecks_one-vlog95"
++    }
++}
+diff --git a/ivtest/vvp_tests/notimingchecks_tree.json b/ivtest/vvp_tests/notimingchecks_tree.json
+new file mode 100644
+index 000000000..8137faf7f
+--- /dev/null
++++ b/ivtest/vvp_tests/notimingchecks_tree.json
+@@ -0,0 +1,10 @@
++{
++    "type": "normal",
++    "source": "notimingchecks_instance.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "t"],
++    "vvp-args-extended": ["+notimingchecks=t.u_sync"],
++    "gold": "notimingchecks_tree",
++    "vlog95": {
++        "gold": "notimingchecks_tree-vlog95"
++    }
++}
+diff --git a/vvp/compile.cc b/vvp/compile.cc
+index 6565ae775..bdecc5df4 100644
+--- a/vvp/compile.cc
++++ b/vvp/compile.cc
+@@ -1071,6 +1071,88 @@ struct signed_recrem_link {
+ };
+ static std::vector<signed_recrem_link> signed_recrem_links;
+ 
++// The +notimingchecks plusarg turns timing checks off, either all of them or,
++// as +notimingchecks=<pattern>, those in the instances that match a
++// hierarchical name and in anything below them. A * in the pattern matches
++// any characters. The checks still exist for VPI and SDF, and named delayed
++// terminals keep the shifts that the declared limits ask for, but the check
++// gets to see no events. So it costs no run time, reports no violation and
++// does not toggle its notifier.
++struct no_timing_check_s {
++      const char*pattern; // nil for all checks
++      bool used;
++};
++
++static std::vector<no_timing_check_s>& no_timing_checks()
++{
++      static std::vector<no_timing_check_s> list;
++      static bool ready = false;
++      if (ready) return list;
++      ready = true;
++      static const char option[] = "+notimingchecks";
++      const size_t len = sizeof option - 1;
++      s_vpi_vlog_info info;
++      if (!vpi_get_vlog_info(&info)) return list;
++      for (int idx = 0; idx < info.argc; idx += 1) {
++	    const char*arg = info.argv[idx];
++	    if (strncmp(arg, option, len) != 0) continue;
++	    if (arg[len] == 0) list.push_back({nullptr, true});
++	    else if (arg[len] == '=') list.push_back({arg + len + 1, false});
++      }
++      return list;
++}
++
++static bool match_instance_pattern(const char*pattern, const char*name)
++{
++      const char*star = nullptr;
++      const char*retry = nullptr;
++      while (*name) {
++	    if (*pattern == '*') {
++		  star = pattern++;
++		  retry = name;
++	    } else if (*pattern == *name) {
++		  pattern += 1;
++		  name += 1;
++	    } else if (star) {
++		  pattern = star + 1;
++		  name = ++retry;
++	    } else {
++		  return false;
++	    }
++      }
++      while (*pattern == '*') pattern += 1;
++      return *pattern == 0;
++}
++
++static bool timing_check_enabled(__vpiScope*check_scope)
++{
++      bool enabled = true;
++      for (auto&item : no_timing_checks()) {
++	    if (!item.pattern) {
++		  enabled = false;
++		  continue;
++	    }
++	    for (__vpiScope*scope = check_scope; scope; scope = scope->scope) {
++		  if (!match_instance_pattern(item.pattern,
++					      scope->vpi_get_str(vpiFullName)))
++			continue;
++		  item.used = true;
++		  enabled = false;
++		  break;
++	    }
++      }
++      return enabled;
++}
++
++// A misspelled pattern would leave checks on without a hint.
++static void report_unused_timing_check_patterns()
++{
++      for (const auto&item : no_timing_checks())
++	    if (!item.used)
++		  fprintf(stderr, "vvp: warning: +notimingchecks=%s matches no "
++			  "instance with a timing check.\n", item.pattern);
++}
++
+ static vvp_net_t* timing_delay(const char*source)
+ {
+       auto&stream = timing_delays[source];
+@@ -1132,7 +1214,8 @@ static void link_setuphold_references()
+             for (auto*net : group.second) {
+                   auto*check = static_cast<vvp_fun_tchk_setuphold*>(net->fun);
+                   check->reference_shift = shift;
+-                  stream_net->link(vvp_net_ptr_t(net, 3));
++                  if (check->connected)
++                        stream_net->link(vvp_net_ptr_t(net, 3));
+             }
+       }
+ }
+@@ -1356,6 +1439,7 @@ void compile_cleanup(void)
+       signed_recrem_links.clear();
+       setuphold_references.clear();
+       timing_delays.clear();
++      report_unused_timing_check_patterns();
+       restricted_timing_sources.clear();
+       width_sources.clear();
+       period_sources.clear();
+@@ -2709,7 +2793,8 @@ void compile_tchk_width(unsigned file_idx, unsigned lineno, char* edge_nm,
+       fun->vpi_tchk = obj;
+       width_sources[reference.text].push_back(net);
+       ++restricted_timing_sources[reference.text].total;
+-      input_connect(net, 0, strdup(reference.text));
++      const bool enabled = timing_check_enabled(scope);
++      if (enabled) input_connect(net, 0, strdup(reference.text));
+       compile_vpi_lookup(&obj->reference_, reference.text);
+       if (*notifier) compile_vpi_lookup(&obj->notifier_, notifier);
+       else free(notifier);
+@@ -2745,7 +2830,8 @@ void compile_tchk_period(unsigned file_idx, unsigned lineno, char* edge_nm,
+       fun->vpi_tchk = obj;
+       period_sources[reference.text].push_back(net);
+       ++restricted_timing_sources[reference.text].total;
+-      input_connect(net, 0, strdup(reference.text));
++      const bool enabled = timing_check_enabled(scope);
++      if (enabled) input_connect(net, 0, strdup(reference.text));
+       compile_vpi_lookup(&obj->reference_, reference.text);
+       if (*notifier) compile_vpi_lookup(&obj->notifier_, notifier);
+       else free(notifier);
+@@ -2809,12 +2895,13 @@ void compile_tchk_two_event(int kind, unsigned file_idx, unsigned lineno,
+       obj->data_condition_mode_ = data_condition_mode;
+       fun->vpi_tchk = obj;
+       ++restricted_timing_sources[reference.text].total;
+-      input_connect(net, 0, strdup(reference.text));
++      const bool enabled = timing_check_enabled(scope);
++      if (enabled) input_connect(net, 0, strdup(reference.text));
+       auto&roles = restricted_timing_sources[data.text];
+       ++roles.total;
+       if (kind == vpiRecovery || kind == vpiRemoval)
+             ++roles.standalone_rr_clocks;
+-      input_connect(net, 1, strdup(data.text));
++      if (enabled) input_connect(net, 1, strdup(data.text));
+       compile_vpi_lookup(&obj->reference_, reference.text);
+       resolve_path_terminal(&obj->data_, data);
+       if (*notifier) compile_vpi_lookup(&obj->notifier_, notifier);
+@@ -2911,9 +2998,10 @@ void compile_tchk_recrem(unsigned file_idx, unsigned lineno,
+             signed_recrem_links.push_back({net, reference.text, data.text, true, data_edge == -1});
+       }
+       ++restricted_timing_sources[reference.text].total;
+-      input_connect(net, 0, strdup(reference.text));
++      const bool enabled = timing_check_enabled(scope);
++      if (enabled) input_connect(net, 0, strdup(reference.text));
+       ++restricted_timing_sources[data.text].total;
+-      input_connect(net, 1, strdup(data.text));
++      if (enabled) input_connect(net, 1, strdup(data.text));
+       compile_vpi_lookup(&obj->reference_, reference.text);
+       compile_vpi_lookup(&obj->data_, data.text);
+       if (*notifier) compile_vpi_lookup(&obj->notifier_, notifier);
+@@ -3010,9 +3098,11 @@ void compile_tchk_setuphold(unsigned file_idx, unsigned lineno,
+             ++restricted_timing_sources[reference.text].total;
+       }
+       setuphold_references[reference.text].push_back(net);
+-      stream_net->link(vvp_net_ptr_t(net, 2));
+-      input_connect(net, 0, strdup(reference.text));
+-      input_connect(net, 1, strdup(data.text));
++      const bool enabled = timing_check_enabled(scope);
++      fun->connected = enabled;
++      if (enabled) stream_net->link(vvp_net_ptr_t(net, 2));
++      if (enabled) input_connect(net, 0, strdup(reference.text));
++      if (enabled) input_connect(net, 1, strdup(data.text));
+       compile_vpi_lookup(&obj->reference_, reference.text);
+       compile_vpi_lookup(&obj->data_, data.text);
+       if (operand.bit.text) resolve_path_terminal(&obj->data_bit_, operand.bit);
+diff --git a/vvp/tchk.h b/vvp/tchk.h
+index 152910f8e..8e2eb7992 100644
+--- a/vvp/tchk.h
++++ b/vvp/tchk.h
+@@ -237,6 +237,7 @@ class vvp_fun_tchk_setuphold : public vvp_net_fun_t {
+       bool joint_data_pair(const vvp_fun_tchk_setuphold& peer, bool falling_clock, bool startup) const;
+       void approximate_negative_setup();
+       vvp_fun_tchk_delay* data_transport = nullptr;
++      bool connected = true; // false if +notimingchecks turned it off
+       const char* configure(tchk_limit setup, tchk_limit hold);
+       bool negative_hold = false;
+       vvp_fun_tchk_setuphold(int reference_edge, int data_edge,
+diff --git a/vvp/vvp.man.in b/vvp/vvp.man.in
+index 8da9ef816..b8fc758b8 100644
+--- a/vvp/vvp.man.in
++++ b/vvp/vvp.man.in
+@@ -153,6 +153,13 @@ to print information about the annotation.
+ .B -sdf-verbose
+ This is shorthand for \-sdf\-info \-sdf\-warn.
+ 
++.TP 8
++.B +notimingchecks\fR[\fB=\fIpattern\fR]
++Turn off all timing checks, or those in the instances whose hierarchical
++name matches the pattern and in everything below them. A * matches any
++characters. A check that is off reports no violation, does not toggle its
++notifier and takes no run time.
++
+ .TP 8
+ .B -compatible
+ This extended argument enables improved compatibility with other
+-- 
+2.43.0
+

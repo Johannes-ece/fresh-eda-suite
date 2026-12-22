@@ -1,0 +1,143 @@
+From b104e05bb1729f873504aadeddb2a98f965d0368 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:26:44 +0000
+Subject: [PATCH 14/19] vvp: report the time of timing violations exactly
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
+The time was printed with %g, which keeps six digits, too coarse to find a
+late violation in a waveform. Print up to 15 digits.
+---
+ .../tchk_late_time-vlog95-vvp-stdout.gold     |  2 ++
+ ivtest/gold/tchk_late_time-vvp-stdout.gold    |  2 ++
+ ivtest/ivltests/tchk_late_time.v              | 20 +++++++++++++++++++
+ ivtest/regress-vvp.list                       |  1 +
+ ivtest/vvp_tests/tchk_late_time.json          |  9 +++++++++
+ vvp/tchk.cc                                   | 10 +++++-----
+ 6 files changed, 39 insertions(+), 5 deletions(-)
+ create mode 100644 ivtest/gold/tchk_late_time-vlog95-vvp-stdout.gold
+ create mode 100644 ivtest/gold/tchk_late_time-vvp-stdout.gold
+ create mode 100644 ivtest/ivltests/tchk_late_time.v
+ create mode 100644 ivtest/vvp_tests/tchk_late_time.json
+
+diff --git a/ivtest/gold/tchk_late_time-vlog95-vvp-stdout.gold b/ivtest/gold/tchk_late_time-vlog95-vvp-stdout.gold
+new file mode 100644
+index 000000000..5002d2aea
+--- /dev/null
++++ b/ivtest/gold/tchk_late_time-vlog95-vvp-stdout.gold
+@@ -0,0 +1,2 @@
++Timing violation: $setuphold setup at 4000000.125 (module units), interval=0.01 limit=0.1, work/vlog95.v:46, scope=t.u
++Timing violation: $width at 4000000.275 (module units), width=0.15 limit=0.2 threshold=0, work/vlog95.v:45, scope=t.u
+diff --git a/ivtest/gold/tchk_late_time-vvp-stdout.gold b/ivtest/gold/tchk_late_time-vvp-stdout.gold
+new file mode 100644
+index 000000000..3c02d8ea2
+--- /dev/null
++++ b/ivtest/gold/tchk_late_time-vvp-stdout.gold
+@@ -0,0 +1,2 @@
++Timing violation: $setuphold setup at 4000000.125 (module units), interval=0.01 limit=0.1, ivltests/tchk_late_time.v:6, scope=t.u
++Timing violation: $width at 4000000.275 (module units), width=0.15 limit=0.2 threshold=0, ivltests/tchk_late_time.v:7, scope=t.u
+diff --git a/ivtest/ivltests/tchk_late_time.v b/ivtest/ivltests/tchk_late_time.v
+new file mode 100644
+index 000000000..ad7dc81f7
+--- /dev/null
++++ b/ivtest/ivltests/tchk_late_time.v
+@@ -0,0 +1,20 @@
++// The time of a timing violation must be exact late in a simulation too.
++// With six digits, 4000000.125 ns would be reported as 4e+06.
++`timescale 1ns/1ps
++module ff(input D, input C);
++  specify
++    $setuphold(posedge C, D, 0.1, 0.05);
++    $width(posedge C, 0.2);
++  endspecify
++endmodule
++
++module t;
++  reg D = 0, C = 0;
++  ff u(D, C);
++  initial begin
++    #4000000.115 D = 1;
++    #0.010 C = 1;
++    #0.150 C = 0;
++    #1 $finish(0);
++  end
++endmodule
+diff --git a/ivtest/regress-vvp.list b/ivtest/regress-vvp.list
+index 6a3da59ea..c529b9256 100644
+--- a/ivtest/regress-vvp.list
++++ b/ivtest/regress-vvp.list
+@@ -1770,6 +1770,7 @@ task_return1			vvp_tests/task_return1.json
+ task_return2			vvp_tests/task_return2.json
+ task_return_fail1		vvp_tests/task_return_fail1.json
+ task_return_fail2		vvp_tests/task_return_fail2.json
++tchk_late_time			vvp_tests/tchk_late_time.json
+ ternary_blend_z                vvp_tests/ternary_blend_z.json
+ test_va_math			vvp_tests/test_va_math.json
+ test_vams_math			vvp_tests/test_vams_math.json
+diff --git a/ivtest/vvp_tests/tchk_late_time.json b/ivtest/vvp_tests/tchk_late_time.json
+new file mode 100644
+index 000000000..34be9daab
+--- /dev/null
++++ b/ivtest/vvp_tests/tchk_late_time.json
+@@ -0,0 +1,9 @@
++{
++    "type": "normal",
++    "source": "tchk_late_time.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "t"],
++    "gold": "tchk_late_time",
++    "vlog95": {
++        "gold": "tchk_late_time-vlog95"
++    }
++}
+diff --git a/vvp/tchk.cc b/vvp/tchk.cc
+index 4aa4ec550..ce619de55 100644
+--- a/vvp/tchk.cc
++++ b/vvp/tchk.cc
+@@ -120,7 +120,7 @@ void vvp_fun_tchk_width::violation(vvp_time64_t now, vvp_time64_t width)
+ {
+       assert(vpi_tchk && vpi_tchk->file_idx_ < file_names.size());
+       __vpiScope* scope = vpi_tchk->scope_;
+-      vpi_printf("Timing violation: $width at %g (module units), "
++      vpi_printf("Timing violation: $width at %.15g (module units), "
+                  "width=%g limit=%g threshold=%g, %s:%u, scope=%s\n",
+                  vpip_time_to_scaled_real(now, scope),
+                  vpip_time_to_scaled_real(width, scope),
+@@ -165,7 +165,7 @@ void vvp_fun_tchk_period::violation(vvp_time64_t now, vvp_time64_t period)
+ {
+       assert(vpi_tchk && vpi_tchk->file_idx_ < file_names.size());
+       __vpiScope* scope = vpi_tchk->scope_;
+-      vpi_printf("Timing violation: $period at %g (module units), "
++      vpi_printf("Timing violation: $period at %.15g (module units), "
+                  "period=%g limit=%g, %s:%u, scope=%s\n",
+                  vpip_time_to_scaled_real(now, scope),
+                  vpip_time_to_scaled_real(period, scope),
+@@ -296,7 +296,7 @@ void vvp_fun_tchk_two_event::violation(vvp_time64_t now, vvp_time64_t interval)
+ {
+       assert(vpi_tchk && vpi_tchk->file_idx_ < file_names.size());
+       __vpiScope* scope = vpi_tchk->scope_;
+-      vpi_printf("Timing violation: $%s at %g (module units), "
++      vpi_printf("Timing violation: $%s at %.15g (module units), "
+                  "interval=%g limit=%g, %s:%u, scope=%s\n",
+                  name(),
+                  vpip_time_to_scaled_real(now, scope),
+@@ -607,7 +607,7 @@ void vvp_fun_tchk_recrem::violation(vvp_time64_t now, bool recovery,
+ {
+       assert(vpi_tchk && vpi_tchk->file_idx_ < file_names.size());
+       __vpiScope* scope = vpi_tchk->scope_;
+-      vpi_printf("Timing violation: $recrem %s at %g (module units), "
++      vpi_printf("Timing violation: $recrem %s at %.15g (module units), "
+                  "interval=%g limit=%g, %s:%u, scope=%s\n",
+                  recovery ? "recovery" : "removal",
+                  vpip_time_to_scaled_real(now, scope),
+@@ -992,7 +992,7 @@ void vvp_fun_tchk_setuphold::violation(vvp_time64_t now, bool setup,
+ {
+       assert(vpi_tchk && vpi_tchk->file_idx_ < file_names.size());
+       __vpiScope* scope = vpi_tchk->scope_;
+-      vpi_printf("Timing violation: $setuphold %s at %g (module units), "
++      vpi_printf("Timing violation: $setuphold %s at %.15g (module units), "
+                  "interval=%g limit=%g, %s:%u, scope=%s\n",
+                  setup ? "setup" : "hold",
+                  vpip_time_to_scaled_real(now, scope),
+-- 
+2.43.0
+

@@ -1,0 +1,2167 @@
+From aefa4cc4f006fb02fc1c59e4ad0b6f3089ee4fe0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:13:25 +0000
+Subject: [PATCH 19/19] sdf: add -sdf-exact for exact signed timing limits
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
+All users of a data signal share one delayed copy for negative limits.
+Latches often have windows for rising and falling data that do not
+overlap, so no single delay fits. The negative limits then become zero,
+and the checks can report violations where there are none.
+
+With -sdf-exact the annotator collects the limits of all $setuphold and
+$recrem checks in an instance and applies them together. vvp finds a delay
+for the clock, for each asynchronous control, and for rising and falling
+data, such that each window contains the clock edge. The cell sees the
+delayed signals, so it also stores the correct value. The checks see the
+edges at the pins, each with the delay of its signal. A cell that cannot be
+solved is annotated as without the option, one limit at a time.
+
+The default does not change.
+---
+ Documentation/usage/vvp_flags.rst             |  27 +
+ .../sdf_exact_fallback-iverilog-stderr.gold   |   0
+ ...exact_fallback-vlog95-iverilog-stderr.gold |   0
+ ...allback-vlog95-iverilog-vlog95-stderr.gold |   0
+ .../sdf_exact_fallback-vlog95-vvp-stdout.gold |   8 +
+ .../gold/sdf_exact_fallback-vvp-stdout.gold   |   8 +
+ .../sdf_exact_limits-iverilog-stderr.gold     |   0
+ ...f_exact_limits-vlog95-iverilog-stderr.gold |   0
+ ..._limits-vlog95-iverilog-vlog95-stderr.gold |   0
+ .../sdf_exact_limits-vlog95-vvp-stdout.gold   | 218 ++++++++
+ ivtest/gold/sdf_exact_limits-vvp-stdout.gold  | 218 ++++++++
+ ivtest/ivltests/sdf_exact_fallback.sdf        |   5 +
+ ivtest/ivltests/sdf_exact_fallback.v          |  30 ++
+ ivtest/ivltests/sdf_exact_limits.sdf          |  14 +
+ ivtest/ivltests/sdf_exact_limits.v            | 244 +++++++++
+ ivtest/regress-vvp.list                       |   2 +
+ ivtest/vvp_tests/sdf_exact_fallback.json      |  10 +
+ ivtest/vvp_tests/sdf_exact_limits.json        |  10 +
+ vpi/sys_sdf.c                                 | 472 ++++++++++++------
+ vvp/compile.cc                                |  15 +
+ vvp/tchk.cc                                   | 357 ++++++++++++-
+ vvp/tchk.h                                    |  55 +-
+ vvp/vpi_priv.h                                |   2 +
+ vvp/vpi_tchk.cc                               |  35 ++
+ vvp/vvp.man.in                                |   6 +
+ 25 files changed, 1569 insertions(+), 167 deletions(-)
+ create mode 100644 ivtest/gold/sdf_exact_fallback-iverilog-stderr.gold
+ create mode 100644 ivtest/gold/sdf_exact_fallback-vlog95-iverilog-stderr.gold
+ create mode 100644 ivtest/gold/sdf_exact_fallback-vlog95-iverilog-vlog95-stderr.gold
+ create mode 100644 ivtest/gold/sdf_exact_fallback-vlog95-vvp-stdout.gold
+ create mode 100644 ivtest/gold/sdf_exact_fallback-vvp-stdout.gold
+ create mode 100644 ivtest/gold/sdf_exact_limits-iverilog-stderr.gold
+ create mode 100644 ivtest/gold/sdf_exact_limits-vlog95-iverilog-stderr.gold
+ create mode 100644 ivtest/gold/sdf_exact_limits-vlog95-iverilog-vlog95-stderr.gold
+ create mode 100644 ivtest/gold/sdf_exact_limits-vlog95-vvp-stdout.gold
+ create mode 100644 ivtest/gold/sdf_exact_limits-vvp-stdout.gold
+ create mode 100644 ivtest/ivltests/sdf_exact_fallback.sdf
+ create mode 100644 ivtest/ivltests/sdf_exact_fallback.v
+ create mode 100644 ivtest/ivltests/sdf_exact_limits.sdf
+ create mode 100644 ivtest/ivltests/sdf_exact_limits.v
+ create mode 100644 ivtest/vvp_tests/sdf_exact_fallback.json
+ create mode 100644 ivtest/vvp_tests/sdf_exact_limits.json
+
+diff --git a/Documentation/usage/vvp_flags.rst b/Documentation/usage/vvp_flags.rst
+index 496d62c07..89c8cd46e 100644
+--- a/Documentation/usage/vvp_flags.rst
++++ b/Documentation/usage/vvp_flags.rst
+@@ -137,6 +137,33 @@ arguments to control aspects of SDF support.
+ 
+   Print warnings and info messages.
+ 
++* -sdf-exact
++
++  Use the exact signed limits of ``$setuphold`` and ``$recrem`` checks.
++
++  Normally all users of a data signal share one delayed copy, and a negative
++  limit that does not fit is replaced by zero, which can report violations
++  where there are none. Latches often have such limits, since their windows
++  for rising and falling data do not overlap. With this option each cell gets
++  its own delay for the clock, for each asynchronous control, and for rising
++  and for falling data, such that every window contains the clock edge. The
++  checks then compare the times at the pins with the limits as they are in the
++  SDF file, and the cell stores the value that follows from them. Each delay is
++  the smallest that fits. For data that changes inside the window this decides
++  which value the cell stores, unless the model makes it ``x`` on a violation.
++
++  This needs an annotation at time 0, checks without conditions, stamp or
++  enable events, and data bit selects, an edge for each event, and a window
++  that contains a time step for each check with a negative limit. The model has
++  to use the delayed signals that the checks declare. A cell for which this is
++  not possible is annotated as without the option; ``-sdf-warn`` lists the
++  limits that differ from those in the file.
++
++  The delays are inside the cell. An output that depends on a delayed signal
++  cannot change before that signal, even if the path delay is shorter. Whether
++  a message says setup or hold (or recovery or removal) for a negative limit
++  depends on these delays; the line below it has the times at the pins.
++
+ Pulse Limits
+ ^^^^^^^^^^^^
+ 
+diff --git a/ivtest/gold/sdf_exact_fallback-iverilog-stderr.gold b/ivtest/gold/sdf_exact_fallback-iverilog-stderr.gold
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/ivtest/gold/sdf_exact_fallback-vlog95-iverilog-stderr.gold b/ivtest/gold/sdf_exact_fallback-vlog95-iverilog-stderr.gold
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/ivtest/gold/sdf_exact_fallback-vlog95-iverilog-vlog95-stderr.gold b/ivtest/gold/sdf_exact_fallback-vlog95-iverilog-vlog95-stderr.gold
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/ivtest/gold/sdf_exact_fallback-vlog95-vvp-stdout.gold b/ivtest/gold/sdf_exact_fallback-vlog95-vvp-stdout.gold
+new file mode 100644
+index 000000000..67023ff5c
+--- /dev/null
++++ b/ivtest/gold/sdf_exact_fallback-vlog95-vvp-stdout.gold
+@@ -0,0 +1,8 @@
++VPI ERROR: cannot change signed SETUPHOLD data shift after delivery or scheduling
++SDF WARNING: ivltests/sdf_exact_fallback.sdf:4: sorry: negative HOLD on combined SETUPHOLD in t.u cannot shift its delayed data; keeping SETUP 200 and HOLD 1000 ticks.
++SDF WARNING: ivltests/sdf_exact_fallback.sdf:5: sorry: negative SETUP limit on combined SETUPHOLD in t.u is not currently supported; using zero.
++SDF WARNING: $setuphold in t.u may report violations that are none: posedge D, hold is 1000 and not -150 ticks.
++SDF WARNING: $setuphold in t.u may report violations that are none: negedge D, setup is 0 and not -5 ticks.
++SDF WARNING: ivltests/sdf_exact_fallback.sdf: 0 timing checks may miss violations, and 2 may report violations that are none.
++Timing violation: $setuphold hold at 20.01 (module units), interval=0.01 limit=0.02, work/vlog95.v:61, scope=t.u
++Timing violation: $setuphold setup at 40.01 (module units), interval=0.15 limit=0.2, work/vlog95.v:60, scope=t.u
+diff --git a/ivtest/gold/sdf_exact_fallback-vvp-stdout.gold b/ivtest/gold/sdf_exact_fallback-vvp-stdout.gold
+new file mode 100644
+index 000000000..12fbe2b96
+--- /dev/null
++++ b/ivtest/gold/sdf_exact_fallback-vvp-stdout.gold
+@@ -0,0 +1,8 @@
++VPI ERROR: cannot change signed SETUPHOLD data shift after delivery or scheduling
++SDF WARNING: ivltests/sdf_exact_fallback.sdf:4: sorry: negative HOLD on combined SETUPHOLD in t.u cannot shift its delayed data; keeping SETUP 200 and HOLD 1000 ticks.
++SDF WARNING: ivltests/sdf_exact_fallback.sdf:5: sorry: negative SETUP limit on combined SETUPHOLD in t.u is not currently supported; using zero.
++SDF WARNING: $setuphold in t.u may report violations that are none: posedge D, hold is 1000 and not -150 ticks.
++SDF WARNING: $setuphold in t.u may report violations that are none: negedge D, setup is 0 and not -5 ticks.
++SDF WARNING: ivltests/sdf_exact_fallback.sdf: 0 timing checks may miss violations, and 2 may report violations that are none.
++Timing violation: $setuphold hold at 20.01 (module units), interval=0.01 limit=0.02, ivltests/sdf_exact_fallback.v:11, scope=t.u
++Timing violation: $setuphold setup at 40.01 (module units), interval=0.15 limit=0.2, ivltests/sdf_exact_fallback.v:10, scope=t.u
+diff --git a/ivtest/gold/sdf_exact_limits-iverilog-stderr.gold b/ivtest/gold/sdf_exact_limits-iverilog-stderr.gold
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/ivtest/gold/sdf_exact_limits-vlog95-iverilog-stderr.gold b/ivtest/gold/sdf_exact_limits-vlog95-iverilog-stderr.gold
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/ivtest/gold/sdf_exact_limits-vlog95-iverilog-vlog95-stderr.gold b/ivtest/gold/sdf_exact_limits-vlog95-iverilog-vlog95-stderr.gold
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/ivtest/gold/sdf_exact_limits-vlog95-vvp-stdout.gold b/ivtest/gold/sdf_exact_limits-vlog95-vvp-stdout.gold
+new file mode 100644
+index 000000000..86f7ca5b8
+--- /dev/null
++++ b/ivtest/gold/sdf_exact_limits-vlog95-vvp-stdout.gold
+@@ -0,0 +1,218 @@
++SDF INFO: Loading ivltests/sdf_exact_limits.sdf from work/vlog95.v:53
++SDF INFO: ivltests/sdf_exact_limits.sdf:1: Version: 3.0
++SDF INFO: ivltests/sdf_exact_limits.sdf:1: Timescale: 1ps
++SDF INFO: ivltests/sdf_exact_limits.sdf:9: RECREM R -> C annotated ($recrem in tb.u7)
++SDF INFO: ivltests/sdf_exact_limits.sdf:9: SETUPHOLD D -> C annotated ($setuphold in tb.u7)
++SDF INFO: ivltests/sdf_exact_limits.sdf:9: SETUPHOLD D -> C annotated ($setuphold in tb.u7)
++SDF INFO: ivltests/sdf_exact_limits.sdf:10: RECREM R -> C annotated ($recrem in tb.u8)
++SDF INFO: ivltests/sdf_exact_limits.sdf:10: SETUPHOLD D -> C annotated ($setuphold in tb.u8)
++SDF INFO: ivltests/sdf_exact_limits.sdf:10: SETUPHOLD D -> C annotated ($setuphold in tb.u8)
++SDF INFO: ivltests/sdf_exact_limits.sdf: the combined timing checks in 10 instances use the exact limits.
++Timing violation: $setuphold setup at 4000 (module units), interval=114 limit=156, work/vlog95.v:395, scope=tb.u7
++Timing violation: $recrem recovery at 4000 (module units), interval=104 limit=233, work/vlog95.v:393, scope=tb.u7
++Timing violation: $recrem recovery at 4000 (module units), interval=104 limit=141, work/vlog95.v:358, scope=tb.u9
++Timing violation: $setuphold setup at 4000 (module units), interval=114 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 4000 (module units), interval=27 limit=131, work/vlog95.v:360, scope=tb.u0
++    at the pins: clock at 4000, data at 3886, limits setup=218 hold=-86
++Timing violation: $recrem recovery at 4000 (module units), interval=104 limit=170, work/vlog95.v:358, scope=tb.u0
++Timing violation: $setuphold setup at 4000 (module units), interval=114 limit=219, work/vlog95.v:395, scope=tb.u5
++Timing violation: $recrem recovery at 4089 (module units), interval=1 limit=97, work/vlog95.v:393, scope=tb.u2
++    at the pins: control at 3896, clock at 4000, limits recovery=200 removal=-102
++Timing violation: $setuphold hold at 4164 (module units), interval=164 limit=199, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold hold at 4164 (module units), interval=164 limit=277, work/vlog95.v:394, scope=tb.u7
++Timing violation: $setuphold hold at 4164 (module units), interval=164 limit=166, work/vlog95.v:394, scope=tb.u11
++Timing violation: $setuphold hold at 4164 (module units), interval=164 limit=184, work/vlog95.v:359, scope=tb.u10
++Timing violation: $recrem recovery at 4202 (module units), interval=104 limit=206, work/vlog95.v:358, scope=tb.u4
++Timing violation: $setuphold hold at 4253 (module units), interval=164 limit=229, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold hold at 4269 (module units), interval=164 limit=286, work/vlog95.v:394, scope=tb.u1
++K 0 001000010000 111110110111
++Timing violation: $setuphold setup at 8000 (module units), interval=75 limit=95, work/vlog95.v:360, scope=tb.u8
++Timing violation: $setuphold setup at 8000 (module units), interval=75 limit=156, work/vlog95.v:395, scope=tb.u7
++Timing violation: $setuphold setup at 8000 (module units), interval=75 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 8000 (module units), interval=75 limit=219, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold setup at 8009 (module units), interval=243 limit=298, work/vlog95.v:394, scope=tb.u3
++K 1 000000000000 111110111111
++Timing violation: $setuphold hold at 12220 (module units), interval=220 limit=287, work/vlog95.v:360, scope=tb.u8
++Timing violation: $setuphold hold at 12220 (module units), interval=220 limit=258, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold hold at 12220 (module units), interval=211 limit=261, work/vlog95.v:395, scope=tb.u3
++    at the pins: clock at 12000, data at 12220, limits setup=-8 hold=270
++Timing violation: $setuphold hold at 12220 (module units), interval=131 limit=206, work/vlog95.v:395, scope=tb.u2
++    at the pins: clock at 12000, data at 12220, limits setup=-88 hold=295
++K 2 111111111111 111110111111
++Timing violation: $setuphold setup at 16000 (module units), interval=144 limit=217, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold setup at 16000 (module units), interval=118 limit=168, work/vlog95.v:360, scope=tb.u9
++    at the pins: clock at 16000, data at 15757, limits setup=293 hold=-124
++Timing violation: $setuphold setup at 16000 (module units), interval=58 limit=124, work/vlog95.v:359, scope=tb.u9
++    at the pins: clock at 16000, data at 15856, limits setup=210 hold=-85
++Timing violation: $setuphold setup at 16000 (module units), interval=243 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 16000 (module units), interval=144 limit=209, work/vlog95.v:359, scope=tb.u10
++Timing violation: $setuphold setup at 16000 (module units), interval=134 limit=231, work/vlog95.v:394, scope=tb.u5
++    at the pins: clock at 16000, data at 15856, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 16009 (module units), interval=144 limit=298, work/vlog95.v:394, scope=tb.u3
++Timing violation: $setuphold setup at 16089 (module units), interval=144 limit=209, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold setup at 16105 (module units), interval=144 limit=206, work/vlog95.v:394, scope=tb.u1
++Timing violation: $setuphold hold at 16157 (module units), interval=157 limit=287, work/vlog95.v:360, scope=tb.u8
++Timing violation: $setuphold hold at 16157 (module units), interval=157 limit=258, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold hold at 16157 (module units), interval=148 limit=261, work/vlog95.v:395, scope=tb.u3
++    at the pins: clock at 16000, data at 16157, limits setup=-8 hold=270
++Timing violation: $setuphold hold at 16157 (module units), interval=68 limit=206, work/vlog95.v:395, scope=tb.u2
++    at the pins: clock at 16000, data at 16157, limits setup=-88 hold=295
++Timing violation: $setuphold hold at 16157 (module units), interval=157 limit=163, work/vlog95.v:360, scope=tb.u10
++K 3 111111111111 111110111111
++Timing violation: $recrem removal at 20096 (module units), interval=96 limit=239, work/vlog95.v:393, scope=tb.u7
++Timing violation: $recrem removal at 20096 (module units), interval=96 limit=152, work/vlog95.v:358, scope=tb.u9
++Timing violation: $recrem removal at 20096 (module units), interval=96 limit=199, work/vlog95.v:358, scope=tb.u0
++Timing violation: $recrem removal at 20105 (module units), interval=96 limit=136, work/vlog95.v:393, scope=tb.u3
++Timing violation: $recrem removal at 20173 (module units), interval=68 limit=204, work/vlog95.v:393, scope=tb.u1
++    at the pins: control at 20096, clock at 20000, limits recovery=-27 removal=232
++Timing violation: $recrem removal at 20298 (module units), interval=96 limit=215, work/vlog95.v:358, scope=tb.u4
++K 4 000000000000 111110111111
++Timing violation: $setuphold setup at 24000 (module units), interval=125 limit=156, work/vlog95.v:395, scope=tb.u7
++Timing violation: $setuphold setup at 24000 (module units), interval=0 limit=168, work/vlog95.v:360, scope=tb.u9
++    at the pins: clock at 24000, data at 23875, limits setup=293 hold=-124
++Timing violation: $setuphold setup at 24000 (module units), interval=125 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 24000 (module units), interval=38 limit=131, work/vlog95.v:360, scope=tb.u0
++    at the pins: clock at 24000, data at 23875, limits setup=218 hold=-86
++Timing violation: $setuphold setup at 24000 (module units), interval=125 limit=219, work/vlog95.v:395, scope=tb.u5
++K 5 000000000000 111110111111
++K 6 000000000000 111110111111
++Timing violation: $setuphold setup at 32000 (module units), interval=172 limit=217, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold setup at 32000 (module units), interval=115 limit=156, work/vlog95.v:395, scope=tb.u7
++Timing violation: $setuphold setup at 32000 (module units), interval=86 limit=124, work/vlog95.v:359, scope=tb.u9
++    at the pins: clock at 32000, data at 31828, limits setup=210 hold=-85
++Timing violation: $setuphold setup at 32000 (module units), interval=115 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 32000 (module units), interval=172 limit=209, work/vlog95.v:359, scope=tb.u10
++Timing violation: $setuphold setup at 32000 (module units), interval=28 limit=131, work/vlog95.v:360, scope=tb.u0
++    at the pins: clock at 32000, data at 31885, limits setup=218 hold=-86
++Timing violation: $setuphold setup at 32000 (module units), interval=115 limit=219, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold setup at 32000 (module units), interval=162 limit=231, work/vlog95.v:394, scope=tb.u5
++    at the pins: clock at 32000, data at 31828, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 32009 (module units), interval=172 limit=298, work/vlog95.v:394, scope=tb.u3
++Timing violation: $setuphold setup at 32089 (module units), interval=172 limit=209, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold setup at 32105 (module units), interval=172 limit=206, work/vlog95.v:394, scope=tb.u1
++Timing violation: $setuphold hold at 32172 (module units), interval=172 limit=199, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold hold at 32172 (module units), interval=172 limit=277, work/vlog95.v:394, scope=tb.u7
++Timing violation: $setuphold hold at 32172 (module units), interval=172 limit=184, work/vlog95.v:359, scope=tb.u10
++Timing violation: $setuphold hold at 32261 (module units), interval=172 limit=229, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold hold at 32277 (module units), interval=172 limit=286, work/vlog95.v:394, scope=tb.u1
++K 7 001000010000 111110111111
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=217, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=119, work/vlog95.v:394, scope=tb.u7
++Timing violation: $setuphold setup at 36000 (module units), interval=34 limit=168, work/vlog95.v:360, scope=tb.u9
++    at the pins: clock at 36000, data at 35841, limits setup=293 hold=-124
++Timing violation: $setuphold setup at 36000 (module units), interval=159 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=209, work/vlog95.v:359, scope=tb.u10
++Timing violation: $setuphold setup at 36000 (module units), interval=72 limit=131, work/vlog95.v:360, scope=tb.u0
++    at the pins: clock at 36000, data at 35841, limits setup=218 hold=-86
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=79, work/vlog95.v:359, scope=tb.u0
++Timing violation: $setuphold setup at 36000 (module units), interval=159 limit=219, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold setup at 36000 (module units), interval=15 limit=231, work/vlog95.v:394, scope=tb.u5
++    at the pins: clock at 36000, data at 35975, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=69, work/vlog95.v:394, scope=tb.u11
++Timing violation: $setuphold setup at 36009 (module units), interval=25 limit=298, work/vlog95.v:394, scope=tb.u3
++Timing violation: $setuphold setup at 36089 (module units), interval=25 limit=209, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold setup at 36105 (module units), interval=25 limit=206, work/vlog95.v:394, scope=tb.u1
++K 8 110111111111 111110111111
++Timing violation: $recrem removal at 40110 (module units), interval=110 limit=239, work/vlog95.v:393, scope=tb.u7
++Timing violation: $recrem removal at 40110 (module units), interval=110 limit=152, work/vlog95.v:358, scope=tb.u9
++Timing violation: $recrem removal at 40110 (module units), interval=110 limit=199, work/vlog95.v:358, scope=tb.u0
++Timing violation: $recrem removal at 40119 (module units), interval=110 limit=136, work/vlog95.v:393, scope=tb.u3
++Timing violation: $setuphold hold at 40138 (module units), interval=138 limit=287, work/vlog95.v:360, scope=tb.u8
++Timing violation: $setuphold hold at 40138 (module units), interval=138 limit=258, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold hold at 40138 (module units), interval=129 limit=261, work/vlog95.v:395, scope=tb.u3
++    at the pins: clock at 40000, data at 40138, limits setup=-8 hold=270
++Timing violation: $setuphold hold at 40138 (module units), interval=49 limit=206, work/vlog95.v:395, scope=tb.u2
++    at the pins: clock at 40000, data at 40138, limits setup=-88 hold=295
++Timing violation: $setuphold hold at 40138 (module units), interval=138 limit=142, work/vlog95.v:395, scope=tb.u11
++Timing violation: $setuphold hold at 40138 (module units), interval=138 limit=163, work/vlog95.v:360, scope=tb.u10
++Timing violation: $recrem removal at 40187 (module units), interval=82 limit=204, work/vlog95.v:393, scope=tb.u1
++    at the pins: control at 40110, clock at 40000, limits recovery=-27 removal=232
++Timing violation: $recrem removal at 40312 (module units), interval=110 limit=215, work/vlog95.v:358, scope=tb.u4
++K 9 000000000000 111110111111
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=95, work/vlog95.v:360, scope=tb.u8
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=156, work/vlog95.v:395, scope=tb.u7
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=219, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=72, work/vlog95.v:395, scope=tb.u11
++K 10 001000000001 111110111111
++Timing violation: $setuphold hold at 48132 (module units), interval=132 limit=199, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold hold at 48132 (module units), interval=132 limit=277, work/vlog95.v:394, scope=tb.u7
++Timing violation: $setuphold hold at 48132 (module units), interval=132 limit=166, work/vlog95.v:394, scope=tb.u11
++Timing violation: $setuphold hold at 48132 (module units), interval=132 limit=184, work/vlog95.v:359, scope=tb.u10
++Timing violation: $setuphold hold at 48141 (module units), interval=132 limit=155, work/vlog95.v:394, scope=tb.u3
++Timing violation: $setuphold hold at 48221 (module units), interval=132 limit=229, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold hold at 48237 (module units), interval=132 limit=286, work/vlog95.v:394, scope=tb.u1
++K 11 000000010000 111110111111
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=95, work/vlog95.v:360, scope=tb.u8
++Timing violation: $setuphold setup at 52000 (module units), interval=160 limit=217, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=156, work/vlog95.v:395, scope=tb.u7
++Timing violation: $setuphold setup at 52000 (module units), interval=74 limit=124, work/vlog95.v:359, scope=tb.u9
++    at the pins: clock at 52000, data at 51840, limits setup=210 hold=-85
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 52000 (module units), interval=160 limit=209, work/vlog95.v:359, scope=tb.u10
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=219, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold setup at 52000 (module units), interval=150 limit=231, work/vlog95.v:394, scope=tb.u5
++    at the pins: clock at 52000, data at 51840, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=72, work/vlog95.v:395, scope=tb.u11
++Timing violation: $setuphold setup at 52009 (module units), interval=160 limit=298, work/vlog95.v:394, scope=tb.u3
++Timing violation: $setuphold setup at 52089 (module units), interval=160 limit=209, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold setup at 52105 (module units), interval=160 limit=206, work/vlog95.v:394, scope=tb.u1
++K 12 001000000001 111110111111
++Timing violation: $recrem recovery at 56000 (module units), interval=24 limit=59, work/vlog95.v:358, scope=tb.u8
++Timing violation: $recrem recovery at 56000 (module units), interval=24 limit=233, work/vlog95.v:393, scope=tb.u7
++Timing violation: $recrem recovery at 56000 (module units), interval=24 limit=141, work/vlog95.v:358, scope=tb.u9
++Timing violation: $recrem recovery at 56000 (module units), interval=24 limit=170, work/vlog95.v:358, scope=tb.u0
++Timing violation: $recrem recovery at 56009 (module units), interval=24 limit=65, work/vlog95.v:393, scope=tb.u3
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=199, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=277, work/vlog95.v:394, scope=tb.u7
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=166, work/vlog95.v:394, scope=tb.u11
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=184, work/vlog95.v:359, scope=tb.u10
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=84, work/vlog95.v:359, scope=tb.u0
++Timing violation: $recrem recovery at 56041 (module units), interval=24 limit=89, work/vlog95.v:393, scope=tb.u6
++Timing violation: $setuphold hold at 56046 (module units), interval=37 limit=155, work/vlog95.v:394, scope=tb.u3
++Timing violation: $setuphold hold at 56126 (module units), interval=37 limit=229, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold hold at 56142 (module units), interval=37 limit=286, work/vlog95.v:394, scope=tb.u1
++Timing violation: $setuphold hold at 56175 (module units), interval=175 limit=287, work/vlog95.v:360, scope=tb.u8
++Timing violation: $setuphold hold at 56175 (module units), interval=175 limit=258, work/vlog95.v:395, scope=tb.u5
++Timing violation: $setuphold hold at 56175 (module units), interval=166 limit=261, work/vlog95.v:395, scope=tb.u3
++    at the pins: clock at 56000, data at 56175, limits setup=-8 hold=270
++Timing violation: $setuphold hold at 56175 (module units), interval=86 limit=206, work/vlog95.v:395, scope=tb.u2
++    at the pins: clock at 56000, data at 56175, limits setup=-88 hold=295
++Timing violation: $recrem recovery at 56202 (module units), interval=24 limit=206, work/vlog95.v:358, scope=tb.u4
++K 13 000001010000 111111111111
++Timing violation: $setuphold setup at 60000 (module units), interval=106 limit=156, work/vlog95.v:395, scope=tb.u7
++Timing violation: $setuphold setup at 60000 (module units), interval=106 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 60000 (module units), interval=19 limit=131, work/vlog95.v:360, scope=tb.u0
++    at the pins: clock at 60000, data at 59894, limits setup=218 hold=-86
++Timing violation: $setuphold setup at 60000 (module units), interval=106 limit=219, work/vlog95.v:395, scope=tb.u5
++K 14 000000000000 111111111111
++Timing violation: $setuphold hold at 64260 (module units), interval=260 limit=277, work/vlog95.v:394, scope=tb.u7
++Timing violation: $setuphold hold at 64365 (module units), interval=260 limit=286, work/vlog95.v:394, scope=tb.u1
++K 15 000000000000 111111111111
++K 16 111111111111 111111111111
++K 17 111111111111 111111111111
++Timing violation: $setuphold hold at 76259 (module units), interval=259 limit=277, work/vlog95.v:394, scope=tb.u7
++Timing violation: $setuphold hold at 76364 (module units), interval=259 limit=286, work/vlog95.v:394, scope=tb.u1
++K 18 000000000000 111111111111
++Timing violation: $setuphold setup at 80000 (module units), interval=168 limit=217, work/vlog95.v:359, scope=tb.u8
++Timing violation: $setuphold setup at 80000 (module units), interval=120 limit=168, work/vlog95.v:360, scope=tb.u9
++    at the pins: clock at 80000, data at 79755, limits setup=293 hold=-124
++Timing violation: $setuphold setup at 80000 (module units), interval=82 limit=124, work/vlog95.v:359, scope=tb.u9
++    at the pins: clock at 80000, data at 79832, limits setup=210 hold=-85
++Timing violation: $setuphold setup at 80000 (module units), interval=245 limit=294, work/vlog95.v:360, scope=tb.u10
++Timing violation: $setuphold setup at 80000 (module units), interval=168 limit=209, work/vlog95.v:359, scope=tb.u10
++Timing violation: $setuphold setup at 80000 (module units), interval=158 limit=231, work/vlog95.v:394, scope=tb.u5
++    at the pins: clock at 80000, data at 79832, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 80009 (module units), interval=168 limit=298, work/vlog95.v:394, scope=tb.u3
++Timing violation: $setuphold setup at 80089 (module units), interval=168 limit=209, work/vlog95.v:394, scope=tb.u2
++Timing violation: $setuphold setup at 80105 (module units), interval=168 limit=206, work/vlog95.v:394, scope=tb.u1
++K 19 111111111111 111111111111
++K 20 000000000000 111111111111
++K 21 000000000000 111111111111
++K 22 111111111111 111111111111
++Timing violation: $setuphold setup at 96009 (module units), interval=293 limit=298, work/vlog95.v:394, scope=tb.u3
++K 23 111111111111 111111111111
++Timing violation: $setuphold setup at 100000 (module units), interval=221 limit=231, work/vlog95.v:394, scope=tb.u5
++    at the pins: clock at 100000, data at 99769, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 100009 (module units), interval=231 limit=298, work/vlog95.v:394, scope=tb.u3
++K 24 111111111111 111111111111
+diff --git a/ivtest/gold/sdf_exact_limits-vvp-stdout.gold b/ivtest/gold/sdf_exact_limits-vvp-stdout.gold
+new file mode 100644
+index 000000000..76bf10e7b
+--- /dev/null
++++ b/ivtest/gold/sdf_exact_limits-vvp-stdout.gold
+@@ -0,0 +1,218 @@
++SDF INFO: Loading ivltests/sdf_exact_limits.sdf from ivltests/sdf_exact_limits.v:26
++SDF INFO: ivltests/sdf_exact_limits.sdf:1: Version: 3.0
++SDF INFO: ivltests/sdf_exact_limits.sdf:1: Timescale: 1ps
++SDF INFO: ivltests/sdf_exact_limits.sdf:9: RECREM R -> C annotated ($recrem in tb.u7)
++SDF INFO: ivltests/sdf_exact_limits.sdf:9: SETUPHOLD D -> C annotated ($setuphold in tb.u7)
++SDF INFO: ivltests/sdf_exact_limits.sdf:9: SETUPHOLD D -> C annotated ($setuphold in tb.u7)
++SDF INFO: ivltests/sdf_exact_limits.sdf:10: RECREM R -> C annotated ($recrem in tb.u8)
++SDF INFO: ivltests/sdf_exact_limits.sdf:10: SETUPHOLD D -> C annotated ($setuphold in tb.u8)
++SDF INFO: ivltests/sdf_exact_limits.sdf:10: SETUPHOLD D -> C annotated ($setuphold in tb.u8)
++SDF INFO: ivltests/sdf_exact_limits.sdf: the combined timing checks in 10 instances use the exact limits.
++Timing violation: $setuphold setup at 4000 (module units), interval=114 limit=156, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $recrem recovery at 4000 (module units), interval=104 limit=233, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $recrem recovery at 4000 (module units), interval=104 limit=141, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++Timing violation: $setuphold setup at 4000 (module units), interval=114 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 4000 (module units), interval=27 limit=131, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++    at the pins: clock at 4000, data at 3886, limits setup=218 hold=-86
++Timing violation: $recrem recovery at 4000 (module units), interval=104 limit=170, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++Timing violation: $setuphold setup at 4000 (module units), interval=114 limit=219, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $recrem recovery at 4089 (module units), interval=1 limit=97, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++    at the pins: control at 3896, clock at 4000, limits recovery=200 removal=-102
++Timing violation: $setuphold hold at 4164 (module units), interval=164 limit=199, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold hold at 4164 (module units), interval=164 limit=277, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold hold at 4164 (module units), interval=164 limit=166, ivltests/sdf_exact_limits.v:12, scope=tb.u11
++Timing violation: $setuphold hold at 4164 (module units), interval=164 limit=184, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $recrem recovery at 4202 (module units), interval=104 limit=206, ivltests/sdf_exact_limits.v:9, scope=tb.u4
++Timing violation: $setuphold hold at 4253 (module units), interval=164 limit=229, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold hold at 4269 (module units), interval=164 limit=286, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++K 0 001000010000 111110110111
++Timing violation: $setuphold setup at 8000 (module units), interval=75 limit=95, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold setup at 8000 (module units), interval=75 limit=156, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold setup at 8000 (module units), interval=75 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 8000 (module units), interval=75 limit=219, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold setup at 8009 (module units), interval=243 limit=298, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++K 1 000000000000 111110111111
++Timing violation: $setuphold hold at 12220 (module units), interval=220 limit=287, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold hold at 12220 (module units), interval=220 limit=258, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold hold at 12220 (module units), interval=211 limit=261, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++    at the pins: clock at 12000, data at 12220, limits setup=-8 hold=270
++Timing violation: $setuphold hold at 12220 (module units), interval=131 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++    at the pins: clock at 12000, data at 12220, limits setup=-88 hold=295
++K 2 111111111111 111110111111
++Timing violation: $setuphold setup at 16000 (module units), interval=144 limit=217, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold setup at 16000 (module units), interval=118 limit=168, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++    at the pins: clock at 16000, data at 15757, limits setup=293 hold=-124
++Timing violation: $setuphold setup at 16000 (module units), interval=58 limit=124, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++    at the pins: clock at 16000, data at 15856, limits setup=210 hold=-85
++Timing violation: $setuphold setup at 16000 (module units), interval=243 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 16000 (module units), interval=144 limit=209, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 16000 (module units), interval=134 limit=231, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++    at the pins: clock at 16000, data at 15856, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 16009 (module units), interval=144 limit=298, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold setup at 16089 (module units), interval=144 limit=209, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold setup at 16105 (module units), interval=144 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++Timing violation: $setuphold hold at 16157 (module units), interval=157 limit=287, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold hold at 16157 (module units), interval=157 limit=258, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold hold at 16157 (module units), interval=148 limit=261, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++    at the pins: clock at 16000, data at 16157, limits setup=-8 hold=270
++Timing violation: $setuphold hold at 16157 (module units), interval=68 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++    at the pins: clock at 16000, data at 16157, limits setup=-88 hold=295
++Timing violation: $setuphold hold at 16157 (module units), interval=157 limit=163, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++K 3 111111111111 111110111111
++Timing violation: $recrem removal at 20096 (module units), interval=96 limit=239, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $recrem removal at 20096 (module units), interval=96 limit=152, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++Timing violation: $recrem removal at 20096 (module units), interval=96 limit=199, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++Timing violation: $recrem removal at 20105 (module units), interval=96 limit=136, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $recrem removal at 20173 (module units), interval=68 limit=204, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++    at the pins: control at 20096, clock at 20000, limits recovery=-27 removal=232
++Timing violation: $recrem removal at 20298 (module units), interval=96 limit=215, ivltests/sdf_exact_limits.v:9, scope=tb.u4
++K 4 000000000000 111110111111
++Timing violation: $setuphold setup at 24000 (module units), interval=125 limit=156, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold setup at 24000 (module units), interval=0 limit=168, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++    at the pins: clock at 24000, data at 23875, limits setup=293 hold=-124
++Timing violation: $setuphold setup at 24000 (module units), interval=125 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 24000 (module units), interval=38 limit=131, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++    at the pins: clock at 24000, data at 23875, limits setup=218 hold=-86
++Timing violation: $setuphold setup at 24000 (module units), interval=125 limit=219, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++K 5 000000000000 111110111111
++K 6 000000000000 111110111111
++Timing violation: $setuphold setup at 32000 (module units), interval=172 limit=217, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold setup at 32000 (module units), interval=115 limit=156, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold setup at 32000 (module units), interval=86 limit=124, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++    at the pins: clock at 32000, data at 31828, limits setup=210 hold=-85
++Timing violation: $setuphold setup at 32000 (module units), interval=115 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 32000 (module units), interval=172 limit=209, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 32000 (module units), interval=28 limit=131, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++    at the pins: clock at 32000, data at 31885, limits setup=218 hold=-86
++Timing violation: $setuphold setup at 32000 (module units), interval=115 limit=219, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold setup at 32000 (module units), interval=162 limit=231, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++    at the pins: clock at 32000, data at 31828, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 32009 (module units), interval=172 limit=298, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold setup at 32089 (module units), interval=172 limit=209, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold setup at 32105 (module units), interval=172 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++Timing violation: $setuphold hold at 32172 (module units), interval=172 limit=199, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold hold at 32172 (module units), interval=172 limit=277, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold hold at 32172 (module units), interval=172 limit=184, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold hold at 32261 (module units), interval=172 limit=229, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold hold at 32277 (module units), interval=172 limit=286, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++K 7 001000010000 111110111111
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=217, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=119, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold setup at 36000 (module units), interval=34 limit=168, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++    at the pins: clock at 36000, data at 35841, limits setup=293 hold=-124
++Timing violation: $setuphold setup at 36000 (module units), interval=159 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=209, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 36000 (module units), interval=72 limit=131, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++    at the pins: clock at 36000, data at 35841, limits setup=218 hold=-86
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=79, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++Timing violation: $setuphold setup at 36000 (module units), interval=159 limit=219, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold setup at 36000 (module units), interval=15 limit=231, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++    at the pins: clock at 36000, data at 35975, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 36000 (module units), interval=25 limit=69, ivltests/sdf_exact_limits.v:12, scope=tb.u11
++Timing violation: $setuphold setup at 36009 (module units), interval=25 limit=298, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold setup at 36089 (module units), interval=25 limit=209, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold setup at 36105 (module units), interval=25 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++K 8 110111111111 111110111111
++Timing violation: $recrem removal at 40110 (module units), interval=110 limit=239, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $recrem removal at 40110 (module units), interval=110 limit=152, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++Timing violation: $recrem removal at 40110 (module units), interval=110 limit=199, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++Timing violation: $recrem removal at 40119 (module units), interval=110 limit=136, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold hold at 40138 (module units), interval=138 limit=287, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold hold at 40138 (module units), interval=138 limit=258, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold hold at 40138 (module units), interval=129 limit=261, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++    at the pins: clock at 40000, data at 40138, limits setup=-8 hold=270
++Timing violation: $setuphold hold at 40138 (module units), interval=49 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++    at the pins: clock at 40000, data at 40138, limits setup=-88 hold=295
++Timing violation: $setuphold hold at 40138 (module units), interval=138 limit=142, ivltests/sdf_exact_limits.v:12, scope=tb.u11
++Timing violation: $setuphold hold at 40138 (module units), interval=138 limit=163, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $recrem removal at 40187 (module units), interval=82 limit=204, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++    at the pins: control at 40110, clock at 40000, limits recovery=-27 removal=232
++Timing violation: $recrem removal at 40312 (module units), interval=110 limit=215, ivltests/sdf_exact_limits.v:9, scope=tb.u4
++K 9 000000000000 111110111111
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=95, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=156, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=219, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold setup at 44000 (module units), interval=41 limit=72, ivltests/sdf_exact_limits.v:12, scope=tb.u11
++K 10 001000000001 111110111111
++Timing violation: $setuphold hold at 48132 (module units), interval=132 limit=199, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold hold at 48132 (module units), interval=132 limit=277, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold hold at 48132 (module units), interval=132 limit=166, ivltests/sdf_exact_limits.v:12, scope=tb.u11
++Timing violation: $setuphold hold at 48132 (module units), interval=132 limit=184, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold hold at 48141 (module units), interval=132 limit=155, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold hold at 48221 (module units), interval=132 limit=229, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold hold at 48237 (module units), interval=132 limit=286, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++K 11 000000010000 111110111111
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=95, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold setup at 52000 (module units), interval=160 limit=217, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=156, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold setup at 52000 (module units), interval=74 limit=124, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++    at the pins: clock at 52000, data at 51840, limits setup=210 hold=-85
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 52000 (module units), interval=160 limit=209, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=219, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold setup at 52000 (module units), interval=150 limit=231, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++    at the pins: clock at 52000, data at 51840, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 52000 (module units), interval=57 limit=72, ivltests/sdf_exact_limits.v:12, scope=tb.u11
++Timing violation: $setuphold setup at 52009 (module units), interval=160 limit=298, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold setup at 52089 (module units), interval=160 limit=209, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold setup at 52105 (module units), interval=160 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++K 12 001000000001 111110111111
++Timing violation: $recrem recovery at 56000 (module units), interval=24 limit=59, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $recrem recovery at 56000 (module units), interval=24 limit=233, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $recrem recovery at 56000 (module units), interval=24 limit=141, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++Timing violation: $recrem recovery at 56000 (module units), interval=24 limit=170, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++Timing violation: $recrem recovery at 56009 (module units), interval=24 limit=65, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=199, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=277, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=166, ivltests/sdf_exact_limits.v:12, scope=tb.u11
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=184, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold hold at 56037 (module units), interval=37 limit=84, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++Timing violation: $recrem recovery at 56041 (module units), interval=24 limit=89, ivltests/sdf_exact_limits.v:12, scope=tb.u6
++Timing violation: $setuphold hold at 56046 (module units), interval=37 limit=155, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold hold at 56126 (module units), interval=37 limit=229, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold hold at 56142 (module units), interval=37 limit=286, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++Timing violation: $setuphold hold at 56175 (module units), interval=175 limit=287, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold hold at 56175 (module units), interval=175 limit=258, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++Timing violation: $setuphold hold at 56175 (module units), interval=166 limit=261, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++    at the pins: clock at 56000, data at 56175, limits setup=-8 hold=270
++Timing violation: $setuphold hold at 56175 (module units), interval=86 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++    at the pins: clock at 56000, data at 56175, limits setup=-88 hold=295
++Timing violation: $recrem recovery at 56202 (module units), interval=24 limit=206, ivltests/sdf_exact_limits.v:9, scope=tb.u4
++K 13 000001010000 111111111111
++Timing violation: $setuphold setup at 60000 (module units), interval=106 limit=156, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold setup at 60000 (module units), interval=106 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 60000 (module units), interval=19 limit=131, ivltests/sdf_exact_limits.v:9, scope=tb.u0
++    at the pins: clock at 60000, data at 59894, limits setup=218 hold=-86
++Timing violation: $setuphold setup at 60000 (module units), interval=106 limit=219, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++K 14 000000000000 111111111111
++Timing violation: $setuphold hold at 64260 (module units), interval=260 limit=277, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold hold at 64365 (module units), interval=260 limit=286, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++K 15 000000000000 111111111111
++K 16 111111111111 111111111111
++K 17 111111111111 111111111111
++Timing violation: $setuphold hold at 76259 (module units), interval=259 limit=277, ivltests/sdf_exact_limits.v:12, scope=tb.u7
++Timing violation: $setuphold hold at 76364 (module units), interval=259 limit=286, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++K 18 000000000000 111111111111
++Timing violation: $setuphold setup at 80000 (module units), interval=168 limit=217, ivltests/sdf_exact_limits.v:9, scope=tb.u8
++Timing violation: $setuphold setup at 80000 (module units), interval=120 limit=168, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++    at the pins: clock at 80000, data at 79755, limits setup=293 hold=-124
++Timing violation: $setuphold setup at 80000 (module units), interval=82 limit=124, ivltests/sdf_exact_limits.v:9, scope=tb.u9
++    at the pins: clock at 80000, data at 79832, limits setup=210 hold=-85
++Timing violation: $setuphold setup at 80000 (module units), interval=245 limit=294, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 80000 (module units), interval=168 limit=209, ivltests/sdf_exact_limits.v:9, scope=tb.u10
++Timing violation: $setuphold setup at 80000 (module units), interval=158 limit=231, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++    at the pins: clock at 80000, data at 79832, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 80009 (module units), interval=168 limit=298, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++Timing violation: $setuphold setup at 80089 (module units), interval=168 limit=209, ivltests/sdf_exact_limits.v:12, scope=tb.u2
++Timing violation: $setuphold setup at 80105 (module units), interval=168 limit=206, ivltests/sdf_exact_limits.v:12, scope=tb.u1
++K 19 111111111111 111111111111
++K 20 000000000000 111111111111
++K 21 000000000000 111111111111
++K 22 111111111111 111111111111
++Timing violation: $setuphold setup at 96009 (module units), interval=293 limit=298, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++K 23 111111111111 111111111111
++Timing violation: $setuphold setup at 100000 (module units), interval=221 limit=231, ivltests/sdf_exact_limits.v:12, scope=tb.u5
++    at the pins: clock at 100000, data at 99769, limits setup=241 hold=-9
++Timing violation: $setuphold setup at 100009 (module units), interval=231 limit=298, ivltests/sdf_exact_limits.v:12, scope=tb.u3
++K 24 111111111111 111111111111
+diff --git a/ivtest/ivltests/sdf_exact_fallback.sdf b/ivtest/ivltests/sdf_exact_fallback.sdf
+new file mode 100644
+index 000000000..ae0460844
+--- /dev/null
++++ b/ivtest/ivltests/sdf_exact_fallback.sdf
+@@ -0,0 +1,5 @@
++(DELAYFILE (SDFVERSION "3.0") (TIMESCALE 1ns)
++ (CELL (CELLTYPE "lat") (INSTANCE u)
++  (TIMINGCHECK
++   (SETUPHOLD (posedge D) (COND E (negedge G)) (0.200) (-0.150))
++   (SETUPHOLD (negedge D) (COND E (negedge G)) (-0.005) (0.020)))))
+diff --git a/ivtest/ivltests/sdf_exact_fallback.v b/ivtest/ivltests/sdf_exact_fallback.v
+new file mode 100644
+index 000000000..9cb754508
+--- /dev/null
++++ b/ivtest/ivltests/sdf_exact_fallback.v
+@@ -0,0 +1,30 @@
++// -sdf-exact cannot solve a check with a condition. Such a cell keeps the
++// usual approximation, in which a negative limit that cannot be applied is
++// zero. All the other limits must still work.
++`timescale 1ns/1ps
++module lat(output reg q, input D, G, E);
++  reg n;
++  wire dD, dG;
++  always @* if (dG) q = dD;
++  specify
++    $setuphold(negedge G &&& E, posedge D, 1, 1, n,,, dG, dD);
++    $setuphold(negedge G &&& E, negedge D, 1, 1, n,,, dG, dD);
++  endspecify
++endmodule
++
++module t;
++  reg D, G, E;
++  wire q;
++  lat u(q, D, G, E);
++  initial begin
++    D = 0; G = 0; E = 1;
++    $sdf_annotate("ivltests/sdf_exact_fallback.sdf");
++    #10 G = 1; D = 1;
++    #10 G = 0;
++    #0.010 D = 0;	// Inside HOLD (20 ps)
++    #10 G = 1;
++    #9.850 D = 1;
++    #0.150 G = 0;	// Inside SETUP (200 ps)
++    #10 $finish(0);
++  end
++endmodule
+diff --git a/ivtest/ivltests/sdf_exact_limits.sdf b/ivtest/ivltests/sdf_exact_limits.sdf
+new file mode 100644
+index 000000000..7cf08f834
+--- /dev/null
++++ b/ivtest/ivltests/sdf_exact_limits.sdf
+@@ -0,0 +1,14 @@
++(DELAYFILE (SDFVERSION "3.0") (TIMESCALE 1ps)
++ (CELL (CELLTYPE "ff") (INSTANCE u0) (TIMINGCHECK (RECREM (posedge R) (posedge C) (170) (199)) (SETUPHOLD (negedge D) (posedge C) (218) (-86)) (SETUPHOLD (posedge D) (posedge C) (79) (84))))
++ (CELL (CELLTYPE "lat") (INSTANCE u1) (TIMINGCHECK (RECREM (posedge R) (negedge C) (-27) (232)) (SETUPHOLD (posedge D) (negedge C) (206) (286)) (SETUPHOLD (negedge D) (negedge C) (-104) (112))))
++ (CELL (CELLTYPE "lat") (INSTANCE u2) (TIMINGCHECK (RECOVERY (posedge R) (negedge C) (200)) (REMOVAL (posedge R) (negedge C) (-102)) (SETUP (posedge D) (negedge C) (209)) (HOLD (negedge D) (negedge C) (295)) (SETUP (negedge D) (negedge C) (-88)) (HOLD (posedge D) (negedge C) (229))))
++ (CELL (CELLTYPE "lat") (INSTANCE u3) (TIMINGCHECK (HOLD (posedge D) (negedge C) (155)) (HOLD (negedge D) (negedge C) (270)) (SETUP (negedge D) (negedge C) (-8)) (RECOVERY (posedge R) (negedge C) (65)) (SETUP (posedge D) (negedge C) (298)) (REMOVAL (posedge R) (negedge C) (136))))
++ (CELL (CELLTYPE "ff") (INSTANCE u4) (TIMINGCHECK (RECOVERY (posedge R) (posedge C) (206)) (REMOVAL (posedge R) (posedge C) (215)) (HOLD (negedge D) (posedge C) (65)) (HOLD (posedge D) (posedge C) (244)) (SETUP (negedge D) (posedge C) (21)) (SETUP (posedge D) (posedge C) (-201))))
++ (CELL (CELLTYPE "lat") (INSTANCE u5) (TIMINGCHECK (HOLD (posedge D) (negedge C) (-9)) (HOLD (negedge D) (negedge C) (258)) (SETUP (negedge D) (negedge C) (219)) (RECOVERY (posedge R) (negedge C) (2)) (REMOVAL (posedge R) (negedge C) (51)) (SETUP (posedge D) (negedge C) (241))))
++ (CELL (CELLTYPE "lat") (INSTANCE u6) (TIMINGCHECK (HOLD (negedge D) (negedge C) (126)) (SETUP (posedge D) (negedge C) (-40)) (REMOVAL (posedge R) (negedge C) (50)) (SETUP (negedge D) (negedge C) (5)) (RECOVERY (posedge R) (negedge C) (89)) (HOLD (posedge D) (negedge C) (85))))
++ (CELL (CELLTYPE "lat") (INSTANCE u7) (TIMINGCHECK (SETUPHOLD (posedge D) (negedge C) (119) (277)) (SETUPHOLD (negedge D) (negedge C) (156) (116)) (RECREM (posedge R) (negedge C) (233) (239))))
++ (CELL (CELLTYPE "ff") (INSTANCE u8) (TIMINGCHECK (SETUPHOLD (negedge D) (posedge C) (95) (287)) (RECREM (posedge R) (posedge C) (59) (33)) (SETUPHOLD (posedge D) (posedge C) (217) (199))))
++ (CELL (CELLTYPE "ff") (INSTANCE u9) (TIMINGCHECK (SETUP (negedge D) (posedge C) (293)) (SETUP (posedge D) (posedge C) (210)) (HOLD (negedge D) (posedge C) (-124)) (RECOVERY (posedge R) (posedge C) (141)) (REMOVAL (posedge R) (posedge C) (152)) (HOLD (posedge D) (posedge C) (-85))))
++ (CELL (CELLTYPE "ff") (INSTANCE u10) (TIMINGCHECK (RECREM (posedge R) (posedge C) (226) (-208)) (SETUPHOLD (posedge D) (posedge C) (209) (184)) (SETUPHOLD (negedge D) (posedge C) (294) (163))))
++ (CELL (CELLTYPE "lat") (INSTANCE u11) (TIMINGCHECK (SETUP (negedge D) (negedge C) (72)) (RECOVERY (posedge R) (negedge C) (240)) (SETUP (posedge D) (negedge C) (69)) (HOLD (negedge D) (negedge C) (142)) (REMOVAL (posedge R) (negedge C) (-205)) (HOLD (posedge D) (negedge C) (166))))
++)
+diff --git a/ivtest/ivltests/sdf_exact_limits.v b/ivtest/ivltests/sdf_exact_limits.v
+new file mode 100644
+index 000000000..40c1fb666
+--- /dev/null
++++ b/ivtest/ivltests/sdf_exact_limits.v
+@@ -0,0 +1,244 @@
++// With -sdf-exact the $setuphold and $recrem checks of a cell use signed
++// limits exactly, even where one shared data delay cannot meet all of them.
++// The instances have random limits, and see random data and reset edges
++// around the clock edge. The gold file holds the violations that follow
++// from the pin times and the limits, and the stored values.
++`timescale 1ps/1ps
++module ff(output reg s, input C,D,R, output reg hit); reg n; wire dc,dd,dr;
++ initial hit=0; always @(n) hit=1; always @(posedge dc or negedge dr) if(!dr) s<=0; else s<=dd;
++ specify $setuphold(posedge C,posedge D,1,1,n,,,dc,dd); $setuphold(posedge C,negedge D,1,1,n,,,dc,dd); $recrem(posedge R,posedge C,1,1,n,,,dr,dc); endspecify endmodule
++module lat(output reg s, input C,D,R, output reg hit); reg n; wire dc,dd,dr;
++ initial hit=0; always @(n) hit=1; always @(dc or dd or dr) if(!dr) s=0; else if(dc) s=dd;
++ specify $setuphold(negedge C,posedge D,1,1,n,,,dc,dd); $setuphold(negedge C,negedge D,1,1,n,,,dc,dd); $recrem(posedge R,negedge C,1,1,n,,,dr,dc); endspecify endmodule
++module tb; reg C,CN,D,R; wire [11:0] s,h; integer k;
++ff u0(s[0],C,D,R,h[0]);
++lat u1(s[1],CN,D,R,h[1]);
++lat u2(s[2],CN,D,R,h[2]);
++lat u3(s[3],CN,D,R,h[3]);
++ff u4(s[4],C,D,R,h[4]);
++lat u5(s[5],CN,D,R,h[5]);
++lat u6(s[6],CN,D,R,h[6]);
++lat u7(s[7],CN,D,R,h[7]);
++ff u8(s[8],C,D,R,h[8]);
++ff u9(s[9],C,D,R,h[9]);
++ff u10(s[10],C,D,R,h[10]);
++lat u11(s[11],CN,D,R,h[11]);
++initial begin C=0; CN=1; D=0; R=1; $sdf_annotate("ivltests/sdf_exact_limits.sdf",tb); end
++task clr; ; endtask
++
++initial begin
++#2700 R=0;
++#801 D=1;
++#385 D=0;
++#10 R=1;
++#104 C=1; CN=0;
++#164 D=1;
++#261 D=0;
++#825 $display("K %0d %b %b",0,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#563 D=1;
++#444 D=0;
++#50 D=1;
++#168 D=0;
++#75 C=1; CN=0;
++#247 R=1;
++#1003 $display("K %0d %b %b",1,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1763 D=1;
++#737 C=1; CN=0;
++#220 D=0;
++#1030 $display("K %0d %b %b",2,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2218 D=1;
++#39 D=0;
++#99 D=1;
++#144 C=1; CN=0;
++#157 D=0;
++#223 D=1;
++#870 $display("K %0d %b %b",3,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#623 D=0;
++#677 C=1; CN=0;
++#96 R=1;
++#338 D=1;
++#816 $display("K %0d %b %b",4,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2375 D=0;
++#125 C=1; CN=0;
++#298 D=1;
++#952 $display("K %0d %b %b",5,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2194 D=0;
++#306 C=1; CN=0;
++#1250 $display("K %0d %b %b",6,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2328 D=1;
++#57 D=0;
++#115 C=1; CN=0;
++#172 D=1;
++#312 D=0;
++#766 $display("K %0d %b %b",7,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2001 D=1;
++#340 D=0;
++#134 D=1;
++#25 C=1; CN=0;
++#478 D=0;
++#772 $display("K %0d %b %b",8,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#567 D=1;
++#167 D=0;
++#216 D=1;
++#350 C=1; CN=0;
++#110 R=1;
++#28 D=0;
++#1112 $display("K %0d %b %b",9,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1839 D=1;
++#315 D=0;
++#7 D=1;
++#298 D=0;
++#41 C=1; CN=0;
++#379 D=1;
++#871 $display("K %0d %b %b",10,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2150 D=0;
++#350 C=1; CN=0;
++#132 D=1;
++#1118 $display("K %0d %b %b",11,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2100 D=0;
++#3 D=1;
++#4 D=0;
++#233 D=1;
++#103 D=0;
++#57 C=1; CN=0;
++#1250 $display("K %0d %b %b",12,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#879 D=1;
++#32 D=0;
++#365 R=1;
++#24 C=1; CN=0;
++#37 D=1;
++#138 D=0;
++#146 D=1;
++#929 $display("K %0d %b %b",13,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#616 D=0;
++#12 D=1;
++#566 D=0;
++#106 C=1; CN=0;
++#270 R=1;
++#980 $display("K %0d %b %b",14,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2500 C=1; CN=0;
++#260 D=1;
++#990 $display("K %0d %b %b",15,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#922 R=1;
++#378 C=1; CN=0;
++#1250 $display("K %0d %b %b",16,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1778 D=0;
++#17 D=1;
++#196 D=0;
++#150 D=1;
++#359 C=1; CN=0;
++#1250 $display("K %0d %b %b",17,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#978 D=0;
++#51 R=1;
++#271 C=1; CN=0;
++#259 D=1;
++#211 D=0;
++#780 $display("K %0d %b %b",18,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#535 D=1;
++#450 R=1;
++#70 D=0;
++#77 D=1;
++#168 C=1; CN=0;
++#436 D=0;
++#814 $display("K %0d %b %b",19,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2500 C=1; CN=0;
++#438 D=1;
++#812 $display("K %0d %b %b",20,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1200 R=0;
++#1300 C=1; CN=0;
++#342 R=1;
++#908 $display("K %0d %b %b",21,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2500 C=1; CN=0;
++#1250 $display("K %0d %b %b",22,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#2055 D=0;
++#152 D=1;
++#293 C=1; CN=0;
++#1250 $display("K %0d %b %b",23,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#1735 D=0;
++#534 D=1;
++#231 C=1; CN=0;
++#1250 $display("K %0d %b %b",24,s,h);
++#50 clr;
++#100 C=0;
++#100 CN=1;
++#100 $finish(0); end endmodule
+diff --git a/ivtest/regress-vvp.list b/ivtest/regress-vvp.list
+index 1b54eec93..d9803e460 100644
+--- a/ivtest/regress-vvp.list
++++ b/ivtest/regress-vvp.list
+@@ -764,6 +764,8 @@ sdf_escaped_interconnect_slash	vvp_tests/sdf_escaped_interconnect_slash.json
+ sdf_escaped_interconnect	vvp_tests/sdf_escaped_interconnect.json
+ sdf_escaped_local		vvp_tests/sdf_escaped_local.json
+ sdf_escaped_missing		vvp_tests/sdf_escaped_missing.json
++sdf_exact_fallback	vvp_tests/sdf_exact_fallback.json
++sdf_exact_limits	vvp_tests/sdf_exact_limits.json
+ sdf_header			vvp_tests/sdf_header.json
+ sdf_instance_malformed		vvp_tests/sdf_instance_malformed.json
+ sdf_instance_named	vvp_tests/sdf_instance_named.json
+diff --git a/ivtest/vvp_tests/sdf_exact_fallback.json b/ivtest/vvp_tests/sdf_exact_fallback.json
+new file mode 100644
+index 000000000..16e9a01e5
+--- /dev/null
++++ b/ivtest/vvp_tests/sdf_exact_fallback.json
+@@ -0,0 +1,10 @@
++{
++    "type": "normal",
++    "source": "sdf_exact_fallback.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "t"],
++    "vvp-args-extended": ["-sdf-exact", "-sdf-warn"],
++    "gold": "sdf_exact_fallback",
++    "vlog95": {
++        "gold": "sdf_exact_fallback-vlog95"
++    }
++}
+diff --git a/ivtest/vvp_tests/sdf_exact_limits.json b/ivtest/vvp_tests/sdf_exact_limits.json
+new file mode 100644
+index 000000000..b92287279
+--- /dev/null
++++ b/ivtest/vvp_tests/sdf_exact_limits.json
+@@ -0,0 +1,10 @@
++{
++    "type": "normal",
++    "source": "sdf_exact_limits.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "tb"],
++    "vvp-args-extended": ["-sdf-exact", "-sdf-info"],
++    "gold": "sdf_exact_limits",
++    "vlog95": {
++        "gold": "sdf_exact_limits-vlog95"
++    }
++}
+diff --git a/vpi/sys_sdf.c b/vpi/sys_sdf.c
+index c6cddae09..63bad868c 100644
+--- a/vpi/sys_sdf.c
++++ b/vpi/sys_sdf.c
+@@ -32,6 +32,7 @@
+ 
+ int sdf_flag_warning = 0;
+ int sdf_flag_inform = 0;
++static int sdf_flag_exact = 0;
+ int sdf_min_typ_max;
+ 
+   /* Scope of the $sdf_annotate call. Annotation starts here. */
+@@ -800,6 +801,9 @@ static void check_command_line_args(void)
+ 	    if (strcmp(vlog_info.argv[idx],"-sdf-warn") == 0) {
+ 		  sdf_flag_warning = 1;
+ 
++	    } else if (strcmp(vlog_info.argv[idx],"-sdf-exact") == 0) {
++		  sdf_flag_exact = 1;
++
+ 	    } else if (strcmp(vlog_info.argv[idx],"-sdf-info") == 0) {
+ 		  sdf_flag_inform = 1;
+ 
+@@ -1162,7 +1166,9 @@ static bool sdf_same_limit(struct sdf_signed_limit a, struct sdf_signed_limit b)
+  */
+ struct sdf_limit_request {
+       vpiHandle check;
++      bool done;
+       bool defined[2];
++      double asked[2]; /* as in the file */
+       struct sdf_signed_limit limit[2];
+       int lineno;
+ };
+@@ -1211,6 +1217,7 @@ static void sdf_note_request(vpiHandle check, vpiHandle scope, unsigned which,
+       struct sdf_limit_request*req = &limit_requests[limit_request_table[slot]-1];
+       req->defined[which] = true;
+       req->limit[which] = limit;
++      req->asked[which] = value->value / sdf_delay_scale(scope);
+       req->lineno = lineno;
+ }
+ 
+@@ -1355,9 +1362,12 @@ static void sdf_report_limits(const struct sdf_limit_request*req,
+       vpi_printf(".\n");
+ }
+ 
++static void sdf_set_deferred(void);
++
+ static void sdf_finish_limits(void)
+ {
+       unsigned long weaker_count = 0, stricter_count = 0;
++      if (sdf_flag_exact) sdf_set_deferred();
+       for (size_t idx = 0; idx < limit_request_count; idx += 1) {
+             const struct sdf_limit_request*req = &limit_requests[idx];
+             struct sdf_signed_limit in_use[2] = {{0}};
+@@ -1555,6 +1565,104 @@ static enum sdf_pair_result sdf_try_recrem(vpiHandle check, vpiHandle scope,
+  * and RECREM.
+  * Standard cross-mapping updates standalone checks and the corresponding
+  * combined limit slots. An omitted slot retains the existing object value. */
++static void sdf_set_recrem_check(vpiHandle check, int target, int check_type,
++                                 const char*reference_name, const char*data_name,
++                                 struct sdf_delay_s recovery, struct sdf_delay_s removal,
++                                 int lineno, struct sdf_negative_reports*reported,
++                                 bool may_defer)
++{
++      const char* name = check_type == vpiRecovery ? "RECOVERY" :
++                         check_type == vpiRemoval ? "REMOVAL" : "RECREM";
++      vpiHandle scope = vpi_handle(vpiScope, check);
++      double scale = sdf_delay_scale(scope);
++      double scaled_recovery = fmax(0.0, recovery.value) * scale;
++      double scaled_removal = fmax(0.0, removal.value) * scale;
++      // Validate the record before any write, including both supplied
++      // values when the record also addresses a standalone peer.
++      if ((recovery.defined && !sdf_tchk_limit_valid(scaled_recovery, scope)) ||
++          (removal.defined && !sdf_tchk_limit_valid(scaled_removal, scope))) {
++            vpi_printf("SDF ERROR: %s:%d: unrepresentable %s limit\n",
++                       sdf_fname, lineno, name);
++            return;
++      }
++      const struct sdf_delay_s asked_recovery = {recovery.defined, recovery.value * scale};
++      const struct sdf_delay_s asked_removal = {removal.defined, removal.value * scale};
++      if (target != vpiRemoval)
++            sdf_note_request(check, scope, 0, &asked_recovery, lineno);
++      if (target != vpiRecovery)
++            sdf_note_request(check, scope, 1, &asked_removal, lineno);
++      if (sdf_flag_exact && may_defer && target == vpiRecrem) return;
++      s_vpi_time values[2];
++      s_vpi_delay delays;
++      memset(values, 0, sizeof values);
++      memset(&delays, 0, sizeof delays);
++      delays.da = values;
++      delays.no_of_delays = target == vpiRecrem ? 2 : 1;
++      delays.time_type = vpiScaledRealTime;
++      if (target == vpiRecrem) {
++            const bool negative = (recovery.defined && recovery.value < 0) ||
++                                  (removal.defined && removal.value < 0);
++            struct sdf_signed_limit old[2] = {{0}};
++            if (!sdf_get_limit_pair(check, scope, negative, old)) {
++                  vpi_printf("SDF ERROR: %s:%d: cannot read RECREM limits in %s.\n",
++                             sdf_fname, lineno, vpi_get_str(vpiFullName, scope));
++                  return;
++            }
++            const bool was_signed = old[0].negative || old[1].negative;
++            if ((negative || was_signed) && check_type == vpiRecrem) {
++                  const struct sdf_delay_s input[] = {
++                        {recovery.defined, recovery.value * scale},
++                        {removal.defined, removal.value * scale}
++                  };
++                  struct sdf_tchk_update update = {0};
++                  enum sdf_pair_result result = sdf_try_recrem(check, scope, input, old,
++                        lineno, reported, &update);
++                  if (sdf_flag_inform && (result == PAIR_CHANGED || result == PAIR_SAME)) {
++                        update.unchanged = result == PAIR_SAME;
++                        sdf_tchk_info(lineno, name, reference_name,
++                                      data_name, target, scope, update, NULL);
++                  }
++                  if (result != PAIR_RETAINED) return;
++            }
++            if (was_signed) {
++                  vpi_printf("SDF ERROR: %s:%d: cannot replace the bound signed "
++                             "RECREM in %s; limits unchanged.\n",
++                             sdf_fname, lineno, vpi_get_str(vpiFullName, scope));
++                  return;
++            }
++            delays.time_type = vpiSimTime;
++            for (unsigned i = 0; i < 2; ++i) {
++                  values[i].type = vpiSimTime;
++                  values[i].high = old[i].magnitude >> 32;
++                  values[i].low = old[i].magnitude & 0xffffffff;
++            }
++            if (recovery.defined)
++                  sdf_tchk_limit_time(scaled_recovery, scope, &values[0]);
++            if (removal.defined)
++                  sdf_tchk_limit_time(scaled_removal, scope, &values[1]);
++      } else {
++            values[0].type = vpiScaledRealTime;
++            values[0].real = target == vpiRecovery ? scaled_recovery : scaled_removal;
++      }
++      sdf_report_negative_limits(target, scope, lineno, recovery.value,
++                                 removal.value, reported, false);
++      vpi_put_delays(check, &delays);
++      if (sdf_flag_inform) {
++            struct sdf_tchk_update update = {0};
++            update.zero_first = target != vpiRemoval &&
++                                recovery.defined && recovery.value < 0;
++            update.zero_second = target != vpiRecovery &&
++                                 removal.defined && removal.value < 0;
++            const double *limit = NULL;
++            if (check_type == vpiRecovery && !update.zero_first)
++                  limit = &scaled_recovery;
++            if (check_type == vpiRemoval && !update.zero_second)
++                  limit = &scaled_removal;
++            sdf_tchk_info(lineno, name, reference_name, data_name,
++                          target, scope, update, limit);
++      }
++}
++
+ static void sdf_recovery_removal_values_cell(int check_type, struct sdf_tchk_port_s reference,
+                                   struct sdf_tchk_port_s data,
+                                   struct sdf_delay_s recovery,
+@@ -1595,93 +1703,8 @@ static void sdf_recovery_removal_values_cell(int check_type, struct sdf_tchk_por
+                 !sdf_tchk_terminal_matches(check, vpiTchkRefTerm, reference))
+                   continue;
+             matches += 1;
+-            vpiHandle scope = vpi_handle(vpiScope, check);
+-            double scale = sdf_delay_scale(scope);
+-            double scaled_recovery = fmax(0.0, recovery.value) * scale;
+-            double scaled_removal = fmax(0.0, removal.value) * scale;
+-            // Validate the record before any write, including both supplied
+-            // values when the record also addresses a standalone peer.
+-            if ((recovery.defined && !sdf_tchk_limit_valid(scaled_recovery, scope)) ||
+-                (removal.defined && !sdf_tchk_limit_valid(scaled_removal, scope))) {
+-                  vpi_printf("SDF ERROR: %s:%d: unrepresentable %s limit\n",
+-                             sdf_fname, lineno, name);
+-                  continue;
+-            }
+-            const struct sdf_delay_s asked_recovery = {recovery.defined, recovery.value * scale};
+-            const struct sdf_delay_s asked_removal = {removal.defined, removal.value * scale};
+-            if (target != vpiRemoval)
+-                  sdf_note_request(check, scope, 0, &asked_recovery, lineno);
+-            if (target != vpiRecovery)
+-                  sdf_note_request(check, scope, 1, &asked_removal, lineno);
+-            s_vpi_time values[2];
+-            s_vpi_delay delays;
+-            memset(values, 0, sizeof values);
+-            memset(&delays, 0, sizeof delays);
+-            delays.da = values;
+-            delays.no_of_delays = target == vpiRecrem ? 2 : 1;
+-            delays.time_type = vpiScaledRealTime;
+-            if (target == vpiRecrem) {
+-                  const bool negative = (recovery.defined && recovery.value < 0) ||
+-                                        (removal.defined && removal.value < 0);
+-                  struct sdf_signed_limit old[2] = {{0}};
+-                  if (!sdf_get_limit_pair(check, scope, negative, old)) {
+-                        vpi_printf("SDF ERROR: %s:%d: cannot read RECREM limits in %s.\n",
+-                                   sdf_fname, lineno, vpi_get_str(vpiFullName, scope));
+-                        continue;
+-                  }
+-                  const bool was_signed = old[0].negative || old[1].negative;
+-                  if ((negative || was_signed) && check_type == vpiRecrem) {
+-                        const struct sdf_delay_s input[] = {
+-                              {recovery.defined, recovery.value * scale},
+-                              {removal.defined, removal.value * scale}
+-                        };
+-                        struct sdf_tchk_update update = {0};
+-                        enum sdf_pair_result result = sdf_try_recrem(check, scope, input, old,
+-                              lineno, &reported, &update);
+-                        if (sdf_flag_inform && (result == PAIR_CHANGED || result == PAIR_SAME)) {
+-                              update.unchanged = result == PAIR_SAME;
+-                              sdf_tchk_info(lineno, name, reference.port.string_val,
+-                                            data.port.string_val, target, scope, update, NULL);
+-                        }
+-                        if (result != PAIR_RETAINED) continue;
+-                  }
+-                  if (was_signed) {
+-                        vpi_printf("SDF ERROR: %s:%d: cannot replace the bound signed "
+-                                   "RECREM in %s; limits unchanged.\n",
+-                                   sdf_fname, lineno, vpi_get_str(vpiFullName, scope));
+-                        continue;
+-                  }
+-                  delays.time_type = vpiSimTime;
+-                  for (unsigned i = 0; i < 2; ++i) {
+-                        values[i].type = vpiSimTime;
+-                        values[i].high = old[i].magnitude >> 32;
+-                        values[i].low = old[i].magnitude & 0xffffffff;
+-                  }
+-                  if (recovery.defined)
+-                        sdf_tchk_limit_time(scaled_recovery, scope, &values[0]);
+-                  if (removal.defined)
+-                        sdf_tchk_limit_time(scaled_removal, scope, &values[1]);
+-            } else {
+-                  values[0].type = vpiScaledRealTime;
+-                  values[0].real = target == vpiRecovery ? scaled_recovery : scaled_removal;
+-            }
+-            sdf_report_negative_limits(target, scope, lineno, recovery.value,
+-                                       removal.value, &reported, false);
+-            vpi_put_delays(check, &delays);
+-            if (sdf_flag_inform) {
+-                  struct sdf_tchk_update update = {0};
+-                  update.zero_first = target != vpiRemoval &&
+-                                      recovery.defined && recovery.value < 0;
+-                  update.zero_second = target != vpiRecovery &&
+-                                       removal.defined && removal.value < 0;
+-                  const double *limit = NULL;
+-                  if (check_type == vpiRecovery && !update.zero_first)
+-                        limit = &scaled_recovery;
+-                  if (check_type == vpiRemoval && !update.zero_second)
+-                        limit = &scaled_removal;
+-                  sdf_tchk_info(lineno, name, reference.port.string_val, data.port.string_val,
+-                                target, scope, update, limit);
+-            }
++            sdf_set_recrem_check(check, target, check_type, reference.port.string_val,
++                                    data.port.string_val, recovery, removal, lineno, &reported, true);
+       }
+       if (!matches)
+             vpi_printf("SDF ERROR: %s:%d: Unable to match %s %s -> %s in %s\n",
+@@ -1873,6 +1896,207 @@ static bool sdf_has_standalone_clock_check(vpiHandle scope, vpiHandle ref)
+  * combined limit slots. Use the existing limit for an omitted slot when
+  * checking the resulting window. A nonpositive window can clear a retained
+  * negative HOLD even when the record supplies only SETUP. */
++static void sdf_set_setuphold_check(vpiHandle check, int target, int check_type,
++                                 const char*data_name, const char*reference_name,
++                                 struct sdf_delay_s setup, struct sdf_delay_s hold,
++                                 int lineno, struct sdf_negative_reports*reported,
++                                 bool may_defer)
++{
++      const char* name = check_type == vpiSetup ? "SETUP" :
++                         check_type == vpiHold ? "HOLD" : "SETUPHOLD";
++      vpiHandle scope = vpi_handle(vpiScope, check);
++      double scale = sdf_delay_scale(scope);
++      double scaled_setup = fmax(0.0, setup.value) * scale;
++      double scaled_hold = fmax(0.0, hold.value) * scale;
++      bool signed_hold = false;
++      bool late_qualified = false;
++      if (target == vpiSetupHold && (setup.value < 0 || hold.value < 0)) {
++            vpiHandle ref = vpi_handle(vpiTchkRefTerm, check);
++            vpiHandle dat = vpi_handle(vpiTchkDataTerm, check);
++            bool qualified = vpi_handle(vpiCondition, ref) || vpi_handle(vpiCondition, dat);
++            bool edges = vpi_get(vpiEdge, ref) != vpiNoEdge &&
++                         vpi_get(vpiEdge, dat) != vpiNoEdge;
++            if (setup.value < 0 && !qualified && edges &&
++                !sdf_has_standalone_clock_check(scope, ref))
++                  scaled_setup = setup.value * scale;
++            scaled_hold = hold.value * scale;
++            signed_hold = setup.value >= 0 && (!qualified || edges);
++            if (signed_hold && qualified) {
++                  s_vpi_time now = {0};
++                  now.type = vpiSimTime;
++                  vpi_get_time(NULL, &now);
++                  late_qualified = now.high || now.low;
++            }
++      }
++      if ((setup.defined && !sdf_tchk_limit_valid(fabs(scaled_setup), scope)) ||
++          (hold.defined && !sdf_tchk_limit_valid(fabs(scaled_hold), scope))) {
++            vpi_printf("SDF ERROR: %s:%d: unrepresentable %s limit\n",
++                       sdf_fname, lineno, name);
++            return;
++      }
++      const struct sdf_delay_s asked_setup = {setup.defined, setup.value * scale};
++      const struct sdf_delay_s asked_hold = {hold.defined, hold.value * scale};
++      if (target != vpiHold)
++            sdf_note_request(check, scope, 0, &asked_setup, lineno);
++      if (target != vpiSetup)
++            sdf_note_request(check, scope, 1, &asked_hold, lineno);
++      if (sdf_flag_exact && may_defer && target == vpiSetupHold) return;
++      struct sdf_tchk_update update = {0};
++      update.zero_first = target != vpiHold && setup.defined &&
++                          setup.value < 0 && scaled_setup >= 0;
++      if (target == vpiSetupHold) {
++            struct sdf_delay_s setup_limit = {setup.defined, scaled_setup};
++            struct sdf_delay_s hold_limit = {hold.defined, scaled_hold};
++            if (!sdf_put_setuphold_pair(check, scope, setup_limit, &hold_limit,
++                                        lineno, signed_hold, late_qualified, &update))
++                  return;
++            scaled_hold = hold_limit.value;
++            sdf_report_negative_limits(target, scope, lineno,
++                                       scaled_setup < 0 ? 0.0 : setup.value,
++                                       scaled_hold < 0 ? 0.0 : hold.value,
++                                       reported, update.unchanged);
++      } else {
++            update.zero_second = target == vpiHold && hold.defined && hold.value < 0;
++            sdf_report_negative_limits(target, scope, lineno, setup.value,
++                                       hold.value, reported, false);
++            s_vpi_time value = {0};
++            s_vpi_delay delays = {0};
++            value.type = vpiScaledRealTime;
++            value.real = target == vpiSetup ? scaled_setup : scaled_hold;
++            delays.da = &value;
++            delays.no_of_delays = 1;
++            delays.time_type = vpiScaledRealTime;
++            vpi_put_delays(check, &delays);
++      }
++      if (sdf_flag_inform) {
++            const double *limit = NULL;
++            if (check_type == vpiSetup && !update.zero_first)
++                  limit = &scaled_setup;
++            if (check_type == vpiHold && !update.zero_second)
++                  limit = &scaled_hold;
++            sdf_tchk_info(lineno, name, data_name, reference_name,
++                          target, scope, update, limit);
++      }
++}
++
++/*
++ * Ask for the limits of all the checks in an instance together. The run time
++ * then delays each signal such that every limit holds exactly, or it changes
++ * nothing if that is not possible.
++ */
++static void sdf_apply_exact(vpiHandle scope)
++{
++      vpiHandle checks = vpi_iterate(vpiTchk, scope);
++      vpiHandle check, last = 0;
++      bool any_negative = false;
++      s_vpi_delay delays = {0};
++      while (checks && (check = vpi_scan(checks))) {
++            if (!sdf_is_pair(vpi_get(vpiTchkType, check))) continue;
++            struct sdf_signed_limit use[2] = {{0}};
++            if (!sdf_get_limit_pair(check, scope, true, use)) {
++                  vpi_free_object(checks);
++                  return;
++            }
++            size_t slot = limit_request_table[limit_request_slot(check)];
++            s_vpi_time values[2] = {{0}};
++            for (unsigned idx = 0; idx < 2; idx += 1) {
++                  if (slot && limit_requests[slot-1].defined[idx])
++                        use[idx] = limit_requests[slot-1].limit[idx];
++                  if (use[idx].negative) any_negative = true;
++                  // Do not round a limit that a real cannot hold.
++                  PLI_UINT64 ticks;
++                  if (!sdf_real_magnitude(use[idx].real, scope, &ticks) ||
++                      ticks != use[idx].magnitude) {
++                        vpi_free_object(checks);
++                        return;
++                  }
++                  values[idx].type = vpiScaledRealTime;
++                  values[idx].real = use[idx].real;
++            }
++            delays.da = values;
++            delays.no_of_delays = 2;
++            delays.time_type = vpiScaledRealTime;
++            delays.append_flag = 1;
++            vpi_put_delays(check, &delays);
++            last = check;
++      }
++      // Without a negative limit the usual writes are exact.
++      if (!any_negative) return;
++      delays.da = 0;
++      delays.no_of_delays = 0;
++      delays.append_flag = 2;
++      vpi_put_delays(last, &delays);
++}
++
++/* Set the limits of one check on its own, as without -sdf-exact. A negative
++ * limit that is refused must not take the other one with it, so that goes
++ * first. */
++static void sdf_set_request(const struct sdf_limit_request*req)
++{
++      const int type = vpi_get(vpiTchkType, req->check);
++      const struct sdf_delay_s first = {req->defined[0], req->asked[0]};
++      const struct sdf_delay_s second = {req->defined[1], req->asked[1]};
++      struct sdf_negative_reports reported = {0};
++      char*data = strdup(vpi_get_str(vpiName,
++                         vpi_handle(vpiExpr, vpi_handle(vpiTchkDataTerm, req->check))));
++      char*ref = strdup(vpi_get_str(vpiName,
++                        vpi_handle(vpiExpr, vpi_handle(vpiTchkRefTerm, req->check))));
++      const struct sdf_delay_s omitted = {0, 0.0};
++      const bool split = first.defined && second.defined &&
++                         (first.value < 0) != (second.value < 0);
++      for (unsigned step = 0; step < (split ? 2 : 1); step += 1) {
++            const bool use_first = !split || (first.value >= 0) == (step == 0);
++            const bool use_second = !split || (second.value >= 0) == (step == 0);
++            if (type == vpiSetupHold)
++                  sdf_set_setuphold_check(req->check, type, type, data, ref,
++                                          use_first ? first : omitted, use_second ? second : omitted,
++                                          req->lineno, &reported, false);
++            else
++                  sdf_set_recrem_check(req->check, type, type, ref, data,
++                                       use_first ? first : omitted, use_second ? second : omitted,
++                                       req->lineno, &reported, false);
++      }
++      free(data);
++      free(ref);
++}
++
++static bool sdf_request_is_met(const struct sdf_limit_request*req)
++{
++      struct sdf_signed_limit in_use[2] = {{0}};
++      if (!sdf_limits_in_use(req->check, in_use)) return false;
++      return !(req->defined[0] && !sdf_same_limit(req->limit[0], in_use[0])) &&
++             !(req->defined[1] && !sdf_same_limit(req->limit[1], in_use[1]));
++}
++
++/* With -sdf-exact, the limits of combined checks wait until the whole file
++ * is read, since those of one instance depend on each other. */
++static void sdf_set_deferred(void)
++{
++      size_t exact_count = 0;
++      for (size_t idx = 0; idx < limit_request_count; idx += 1) {
++            if (limit_requests[idx].done ||
++                !sdf_is_pair(vpi_get(vpiTchkType, limit_requests[idx].check))) continue;
++            vpiHandle scope = vpi_handle(vpiScope, limit_requests[idx].check);
++            sdf_apply_exact(scope);
++            vpiHandle checks = vpi_iterate(vpiTchk, scope);
++            vpiHandle check;
++            bool exact = true;
++            while (checks && (check = vpi_scan(checks))) {
++                  size_t slot = limit_request_table[limit_request_slot(check)];
++                  if (!slot || !sdf_is_pair(vpi_get(vpiTchkType, check))) continue;
++                  struct sdf_limit_request*req = &limit_requests[slot-1];
++                  req->done = true;
++                  if (sdf_request_is_met(req)) continue;
++                  exact = false;
++                  sdf_set_request(req);
++            }
++            if (exact) exact_count += 1;
++      }
++      if (sdf_flag_inform)
++            vpi_printf("SDF INFO: %s: the combined timing checks in %lu instances "
++                       "use the exact limits.\n", sdf_fname, (unsigned long)exact_count);
++}
++
+ static void sdf_setup_hold_values_cell(int check_type, struct sdf_tchk_port_s data,
+                                   struct sdf_tchk_port_s reference,
+                                   struct sdf_delay_s setup,
+@@ -1913,78 +2137,8 @@ static void sdf_setup_hold_values_cell(int check_type, struct sdf_tchk_port_s da
+                 !sdf_tchk_terminal_matches(check, vpiTchkRefTerm, reference))
+                   continue;
+             matches += 1;
+-            vpiHandle scope = vpi_handle(vpiScope, check);
+-            double scale = sdf_delay_scale(scope);
+-            double scaled_setup = fmax(0.0, setup.value) * scale;
+-            double scaled_hold = fmax(0.0, hold.value) * scale;
+-            bool signed_hold = false;
+-            bool late_qualified = false;
+-            if (target == vpiSetupHold && (setup.value < 0 || hold.value < 0)) {
+-                  vpiHandle ref = vpi_handle(vpiTchkRefTerm, check);
+-                  vpiHandle dat = vpi_handle(vpiTchkDataTerm, check);
+-                  bool qualified = vpi_handle(vpiCondition, ref) || vpi_handle(vpiCondition, dat);
+-                  bool edges = vpi_get(vpiEdge, ref) != vpiNoEdge &&
+-                               vpi_get(vpiEdge, dat) != vpiNoEdge;
+-                  if (setup.value < 0 && !qualified && edges &&
+-                      !sdf_has_standalone_clock_check(scope, ref))
+-                        scaled_setup = setup.value * scale;
+-                  scaled_hold = hold.value * scale;
+-                  signed_hold = setup.value >= 0 && (!qualified || edges);
+-                  if (signed_hold && qualified) {
+-                        s_vpi_time now = {0};
+-                        now.type = vpiSimTime;
+-                        vpi_get_time(NULL, &now);
+-                        late_qualified = now.high || now.low;
+-                  }
+-            }
+-            if ((setup.defined && !sdf_tchk_limit_valid(fabs(scaled_setup), scope)) ||
+-                (hold.defined && !sdf_tchk_limit_valid(fabs(scaled_hold), scope))) {
+-                  vpi_printf("SDF ERROR: %s:%d: unrepresentable %s limit\n",
+-                             sdf_fname, lineno, name);
+-                  continue;
+-            }
+-            const struct sdf_delay_s asked_setup = {setup.defined, setup.value * scale};
+-            const struct sdf_delay_s asked_hold = {hold.defined, hold.value * scale};
+-            if (target != vpiHold)
+-                  sdf_note_request(check, scope, 0, &asked_setup, lineno);
+-            if (target != vpiSetup)
+-                  sdf_note_request(check, scope, 1, &asked_hold, lineno);
+-            struct sdf_tchk_update update = {0};
+-            update.zero_first = target != vpiHold && setup.defined &&
+-                                setup.value < 0 && scaled_setup >= 0;
+-            if (target == vpiSetupHold) {
+-                  struct sdf_delay_s setup_limit = {setup.defined, scaled_setup};
+-                  struct sdf_delay_s hold_limit = {hold.defined, scaled_hold};
+-                  if (!sdf_put_setuphold_pair(check, scope, setup_limit, &hold_limit,
+-                                              lineno, signed_hold, late_qualified, &update))
+-                        continue;
+-                  scaled_hold = hold_limit.value;
+-                  sdf_report_negative_limits(target, scope, lineno,
+-                                             scaled_setup < 0 ? 0.0 : setup.value,
+-                                             scaled_hold < 0 ? 0.0 : hold.value,
+-                                             &reported, update.unchanged);
+-            } else {
+-                  update.zero_second = target == vpiHold && hold.defined && hold.value < 0;
+-                  sdf_report_negative_limits(target, scope, lineno, setup.value,
+-                                             hold.value, &reported, false);
+-                  s_vpi_time value = {0};
+-                  s_vpi_delay delays = {0};
+-                  value.type = vpiScaledRealTime;
+-                  value.real = target == vpiSetup ? scaled_setup : scaled_hold;
+-                  delays.da = &value;
+-                  delays.no_of_delays = 1;
+-                  delays.time_type = vpiScaledRealTime;
+-                  vpi_put_delays(check, &delays);
+-            }
+-            if (sdf_flag_inform) {
+-                  const double *limit = NULL;
+-                  if (check_type == vpiSetup && !update.zero_first)
+-                        limit = &scaled_setup;
+-                  if (check_type == vpiHold && !update.zero_second)
+-                        limit = &scaled_hold;
+-                  sdf_tchk_info(lineno, name, data.port.string_val, reference.port.string_val,
+-                                target, scope, update, limit);
+-            }
++            sdf_set_setuphold_check(check, target, check_type, data.port.string_val,
++                                    reference.port.string_val, setup, hold, lineno, &reported, true);
+       }
+       if (!matches)
+             vpi_printf("SDF ERROR: %s:%d: Unable to match %s %s -> %s in %s\n",
+diff --git a/vvp/compile.cc b/vvp/compile.cc
+index feca894f5..2ae675178 100644
+--- a/vvp/compile.cc
++++ b/vvp/compile.cc
+@@ -1425,6 +1425,21 @@ void compile_cleanup(void)
+                   yyerror("incompatible shared delayed-data constraints on SETUPHOLD");
+                   compile_errors += 1;
+             }
++      }
++	// Exact limits can be requested later, and need the delayed signals.
++      auto delayed_signal = [](const std::string&name) -> vvp_fun_tchk_delay* {
++	    auto pos = timing_delays.find(name);
++	    return pos == timing_delays.end() ? nullptr
++		  : static_cast<vvp_fun_tchk_delay*>(pos->second->fun);
++      };
++      for (const auto&group : setuphold_references)
++	    for (auto*net : group.second)
++		  static_cast<vvp_fun_tchk_setuphold*>(net->fun)->clock_stream
++			= delayed_signal(group.first);
++      for (const auto&link : signed_recrem_links) {
++	    auto*rr = static_cast<vvp_fun_tchk_recrem*>(link.net->fun);
++	    rr->clock_stream = delayed_signal(link.clock);
++	    rr->control_stream = delayed_signal(link.control);
+       }
+       if (!signed_recrem_links.empty() || !setuphold_references.empty()) {
+             const auto aliases = aliased_timing_sources();
+diff --git a/vvp/tchk.cc b/vvp/tchk.cc
+index 21c5d3fe9..587d70d16 100644
+--- a/vvp/tchk.cc
++++ b/vvp/tchk.cc
+@@ -23,7 +23,11 @@
+ # include "schedule.h"
+ # include "vpi_priv.h"
+ # include "vvp_net_sig.h"
++# include <algorithm>
+ # include <cmath>
++# include <cstdint>
++# include <map>
++# include <set>
+ # include <utility>
+ 
+ bool vpip_tchk_delay_to_ticks(double value, const __vpiScope* scope,
+@@ -248,6 +252,29 @@ static bool tchk_event_matches(int selected_edge, vvp_bit4_t before,
+       return selected_edge == 0 || edge(before, after) == selected_edge;
+ }
+ 
++/*
++ * An edge at the pin of an exact check. It takes effect with the delay of
++ * its signal, after the cell has seen the delayed values of the same time.
++ * Otherwise the cell could overwrite the x that a notifier makes.
++ */
++template <class T> struct tchk_exact_edge_s : public vvp_gen_event_s {
++      tchk_exact_edge_s(T*c, bool r, bool l) : check(c), reference(r), last(l) { }
++      void run_run() override
++      {
++	    if (last) check->exact_event(reference);
++	    else schedule_generic(new tchk_exact_edge_s(check, reference, true),
++				  0, false, true, true);
++      }
++      T*check;
++      bool reference, last;
++};
++
++template <class T> static void schedule_exact_edge(T*check, bool reference, vvp_time64_t delay)
++{
++      schedule_generic(new tchk_exact_edge_s<T>(check, reference, false),
++		       delay, false, true, true);
++}
++
+ void tchk_signal_pair::lookup_(__vpiHandle*reference_handle, __vpiHandle*data_handle)
+ {
+       reference = dynamic_cast<__vpiSignal*>(reference_handle);
+@@ -534,6 +561,8 @@ void vvp_fun_tchk_recrem::approximate_signed()
+ 
+ vvp_time64_t vvp_fun_tchk_recrem::effective_recovery() const
+ {
++      if (exact) return exact_clock_ + (negative_recovery ? -recovery_limit_ : recovery_limit_)
++                        - exact_control_;
+       if (negative_recovery)
+             return clock_shift_ ? clock_shift_ - recovery_limit_ : 0;
+       return recovery_limit_ - control_shift_;
+@@ -541,6 +570,8 @@ vvp_time64_t vvp_fun_tchk_recrem::effective_recovery() const
+ 
+ vvp_time64_t vvp_fun_tchk_recrem::effective_removal() const
+ {
++      if (exact) return exact_control_ + (negative_removal ? -removal_limit_ : removal_limit_)
++                        - exact_clock_;
+       if (negative_removal)
+             return control_shift_ ? control_shift_ - removal_limit_ : 0;
+       return removal_limit_ - clock_shift_;
+@@ -550,6 +581,16 @@ void vvp_fun_tchk_recrem::recv_vec4(vvp_net_ptr_t port,
+                                        const vvp_vector4_t& value,
+                                        vvp_context_t)
+ {
++      if (exact) {
++            if (port.port() > 1) return;
++            const unsigned which = port.port();
++            const vvp_bit4_t before = previous_[which];
++            previous_[which] = value.value(0);
++            if (tchk_event_matches(which ? data_edge_ : reference_edge_,
++                                   before, previous_[which]))
++                  schedule_exact_edge(this, which == 0, which ? exact_clock_ : exact_control_);
++            return;
++      }
+       assert(port.port() < 4 && value.size() == 1 && vpi_tchk);
+       unsigned index = port.port();
+       if ((index == 0 && control_shift_) || (index == 1 && clock_shift_)) return;
+@@ -641,8 +682,8 @@ void vvp_fun_tchk_recrem::violation(vvp_time64_t now, bool recovery,
+                  file_names[vpi_tchk->file_idx_], vpi_tchk->lineno_,
+                  vpi_get_str(vpiFullName, scope));
+ 	// The clock is the data event of a $recrem.
+-      report_pin_times(scope, "control", recovery ? now - interval : now, control_shift_,
+-		       "clock", recovery ? now : now - interval, clock_shift_,
++      report_pin_times(scope, "control", recovery ? now - interval : now, exact ? exact_control_ : control_shift_,
++		       "clock", recovery ? now : now - interval, exact ? exact_clock_ : clock_shift_,
+ 		       "recovery", recovery_limit_, negative_recovery,
+ 		       "removal", removal_limit_, negative_removal);
+       notify_timing_violation(vpi_tchk, vpi_tchk->notifier_);
+@@ -653,6 +694,13 @@ void vvp_fun_tchk_delay::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t& valu
+                                    vvp_context_t context)
+ {
+       vvp_bit4_t next = value.value(0);
++      if (exact_) {
++            const vvp_bit4_t before = last_raw_;
++            last_raw_ = next;
++            data_delivered_or_queued_ = transport_started_ = true;
++            if (before != next) recv_exact_(before, next);
++            return;
++      }
+       if (next != last_raw_) {
+             if (data_delivered_or_queued_ || shift) transport_started_ = true;
+             last_raw_ = next;
+@@ -927,6 +975,16 @@ void vvp_fun_tchk_setuphold::recv_vec4(vvp_net_ptr_t port,
+                                        const vvp_vector4_t& value,
+                                        vvp_context_t)
+ {
++      if (exact) {
++            if (port.port() > 1) return;
++            const unsigned which = port.port();
++            const vvp_bit4_t before = previous_[which];
++            previous_[which] = value.value(0);
++            if (tchk_event_matches(which ? data_edge_ : reference_edge_,
++                                   before, previous_[which]))
++                  schedule_exact_edge(this, which == 0, which ? exact_data_ : exact_clock_);
++            return;
++      }
+       assert(port.port() < 4 && value.size() == 1 && vpi_tchk);
+       unsigned index = port.port();
+       if (index == 0 && reference_shift) return;
+@@ -987,12 +1045,12 @@ void vvp_fun_tchk_setuphold::process_events(bool reference_event, bool data_even
+       // standalone window; two zero limits therefore never violate.
+       if (!setup_limit_ && !hold_limit_) return;
+       vvp_time64_t setup, hold;
+-      if (reference_shift > data_transport->shift) {
+-            const auto relative = reference_shift - data_transport->shift;
++      if (clock_delay_() > data_delay_()) {
++            const auto relative = clock_delay_() - data_delay_();
+             setup = negative_setup ? relative - setup_limit_ : relative + setup_limit_;
+             hold = hold_limit_ - relative;
+       } else {
+-            const auto relative = data_transport->shift - reference_shift;
++            const auto relative = data_delay_() - clock_delay_();
+             setup = setup_limit_ - relative;
+             hold = negative_hold ? relative - hold_limit_ : relative + hold_limit_;
+       }
+@@ -1030,9 +1088,294 @@ void vvp_fun_tchk_setuphold::violation(vvp_time64_t now, bool setup,
+                  vpip_time_to_scaled_real(limit, scope),
+                  file_names[vpi_tchk->file_idx_], vpi_tchk->lineno_,
+                  vpi_get_str(vpiFullName, scope));
+-      report_pin_times(scope, "clock", setup ? now : now - interval, reference_shift,
+-		       "data", setup ? now - interval : now, data_transport->shift,
++      report_pin_times(scope, "clock", setup ? now : now - interval, clock_delay_(),
++		       "data", setup ? now - interval : now, data_delay_(),
+ 		       "setup", setup_limit_, negative_setup,
+ 		       "hold", hold_limit_, negative_hold);
+       notify_timing_violation(vpi_tchk, vpi_tchk->notifier_);
+ }
++
++struct tchk_exact_value_s : public vvp_gen_event_s {
++      tchk_exact_value_s(vvp_fun_tchk_delay*s, vvp_bit4_t v, vvp_time64_t d)
++      : stream(s), value(v), due(d) { }
++      void run_run() override { if (stream) stream->deliver_exact(this); }
++
++      vvp_fun_tchk_delay*stream; // nil if canceled
++      const vvp_bit4_t value;
++      const vvp_time64_t due;
++};
++
++struct vvp_fun_tchk_delay::exact_state {
++      tchk_exact_delays delays;
++      vvp_bit4_t delivered = BIT4_X;
++      std::vector<tchk_exact_value_s*> pending; // In the order of time
++};
++
++vvp_fun_tchk_delay::vvp_fun_tchk_delay(vvp_net_t*output)
++: output_(output)
++{
++}
++
++vvp_fun_tchk_delay::~vvp_fun_tchk_delay()
++{
++}
++
++bool vvp_fun_tchk_delay::can_set_exact() const
++{
++	// The value at the start of the simulation can already be delivered,
++	// but nothing may still be on its way.
++      return exact_ ? exact_->pending.empty() : !shift || !data_delivered_or_queued_;
++}
++
++void vvp_fun_tchk_delay::set_exact(const tchk_exact_delays&delays)
++{
++      if (!exact_) {
++            exact_.reset(new exact_state);
++            exact_->delivered = data_delivered_or_queued_ ? last_raw_ : BIT4_X;
++      }
++      exact_->delays = delays;
++      shift = 0;
++}
++
++void vvp_fun_tchk_delay::recv_exact_(vvp_bit4_t before, vvp_bit4_t after)
++{
++      const vvp_time64_t delay = edge(before, after) < 0 ? exact_->delays.fall
++                                                         : exact_->delays.rise;
++      const vvp_time64_t due = schedule_simtime() + delay;
++
++	// With different delays a value can overtake an earlier one, which
++	// then never arrives.
++      auto&pending = exact_->pending;
++      while (!pending.empty() && pending.back()->due >= due) {
++            pending.back()->stream = nullptr;
++            pending.pop_back();
++      }
++      if (after == (pending.empty() ? exact_->delivered : pending.back()->value)) return;
++
++      auto*event = new tchk_exact_value_s(this, after, due);
++      pending.push_back(event);
++      if (delay) {
++            schedule_generic(event, delay, false, true, true);
++      } else {
++            deliver_exact(event);
++            delete event;
++      }
++}
++
++void vvp_fun_tchk_delay::deliver_exact(tchk_exact_value_s*event)
++{
++      auto&pending = exact_->pending;
++      assert(!pending.empty() && pending.front() == event);
++      pending.erase(pending.begin());
++      exact_->delivered = event->value;
++      output_->send_vec4(vvp_vector4_t(1, event->value), 0);
++}
++
++class tchk_exact_solver {
++    public:
++      const char* collect(__vpiScope*scope);
++      const char* solve();
++      void apply();
++
++    private:
++      typedef int64_t offset_t;
++      static const offset_t NONE = INT64_MAX/4;
++
++	// An offset to find, strictly between two bounds.
++      struct range {
++	    offset_t low = -NONE, high = NONE, value = 0;
++	    void limit(tchk_limit before, tchk_limit after)
++	    {
++		  low = std::max(low, after.negative ? offset_t(after.ticks) : -offset_t(after.ticks));
++		  high = std::min(high, before.negative ? -offset_t(before.ticks) : offset_t(before.ticks));
++	    }
++	      // Take the smallest offset inside the window. Nonnegative
++	      // limits need none, even if no tick is inside.
++	    bool choose()
++	    {
++		  value = 0;
++		  if (low < 0 && high > 0) return true;
++		  if (high - low < 2) return low <= 0 && high >= 0;
++		  value = low >= 0 ? low + 1 : high - 1;
++		  return true;
++	    }
++      };
++      struct data_s {
++	    vvp_fun_tchk_delay*stream;
++	    range edge[2]; // rising, falling
++      };
++      struct control_s {
++	    vvp_fun_tchk_delay*stream;
++	    range offset;
++      };
++      struct clock_s {
++	    vvp_fun_tchk_delay*stream = nullptr;
++	    std::vector<vvp_fun_tchk_setuphold*> setuphold;
++	    std::vector<vvp_fun_tchk_recrem*> recrem;
++	    std::map<vpiHandle,data_s> data;
++	    std::map<vpiHandle,control_s> control;
++	    offset_t delay = 0;
++      };
++      static bool usable_(const vvp_fun_tchk_delay*stream, offset_t rise, offset_t fall);
++      static void set_(vvp_fun_tchk_delay*stream, offset_t rise, offset_t fall);
++      template <class T> static void restart_(T*fun, vvp_time64_t reference, vvp_time64_t data);
++
++      std::map<vpiHandle,clock_s> clocks_;
++};
++
++const char* tchk_exact_solver::collect(__vpiScope*scope)
++{
++      std::set<vpiHandle> data_signals, control_signals;
++      for (auto*item : scope->intern) {
++	    if (auto*obj = dynamic_cast<__vpiTchkSetupHold*>(item)) {
++		  auto*fun = obj->exact_function();
++		  if (obj->reference_condition_ || obj->data_condition_ || obj->data_bit_ ||
++		      obj->stamp_ || obj->enable_ || !obj->stamp_constant_ || !obj->enable_constant_)
++			return "a $setuphold check has conditions or a bit select";
++		  if (!fun->reference_edge_ || !fun->data_edge_)
++			return "a $setuphold check does not name both edges";
++		  auto&clock = clocks_[obj->reference_];
++		  clock.stream = fun->clock_stream;
++		  clock.setuphold.push_back(fun);
++		  data_signals.insert(obj->data_);
++		  auto&data = clock.data[obj->data_];
++		  data.stream = fun->data_transport;
++		  data.edge[fun->data_edge_ < 0].limit(fun->requested[0], fun->requested[1]);
++	    } else if (auto*rr = dynamic_cast<__vpiTchkRecRem*>(item)) {
++		  auto*fun = rr->exact_function();
++		  if (rr->reference_condition_ || rr->data_condition_ ||
++		      rr->stamp_ || rr->enable_ || !rr->stamp_constant_ || !rr->enable_constant_)
++			return "a $recrem check has conditions";
++		  if (!fun->reference_edge_ || !fun->data_edge_)
++			return "a $recrem check does not name both edges";
++		  if (fun->clock_shift_ || fun->control_shift_)
++			return "the $recrem check already uses delayed signals";
++		  auto&clock = clocks_[rr->data_];
++		  if (fun->clock_stream) clock.stream = fun->clock_stream;
++		  clock.recrem.push_back(fun);
++		  control_signals.insert(rr->reference_);
++		  auto&control = clock.control[rr->reference_];
++		  control.stream = fun->control_stream;
++		    // -RECOVERY < clock - control < REMOVAL
++		  control.offset.limit(fun->requested[1], fun->requested[0]);
++	    }
++      }
++	// Each signal must have one role, and belong to one clock.
++      std::set<vpiHandle> seen;
++      std::set<vvp_net_t*> nodes;
++      auto once = [&](vpiHandle handle) {
++	    auto*sig = dynamic_cast<__vpiSignal*>(handle);
++	    return seen.insert(handle).second && sig && nodes.insert(sig->node).second;
++      };
++      for (auto&clock : clocks_) {
++	    if (!once(clock.first)) return "a signal has more than one role";
++	    for (auto&item : clock.second.data)
++		  if (!once(item.first)) return "a signal has more than one role";
++	    for (auto&item : clock.second.control)
++		  if (!once(item.first)) return "a signal has more than one role";
++      }
++      return clocks_.empty() ? "there are no checks" : nullptr;
++}
++
++bool tchk_exact_solver::usable_(const vvp_fun_tchk_delay*stream, offset_t rise, offset_t fall)
++{
++	// Without a named delayed signal the cell cannot see the delay.
++      if (!stream || !stream->has_named_terminal) return rise == 0 && fall == 0;
++      return stream->can_set_exact();
++}
++
++const char* tchk_exact_solver::solve()
++{
++      if (schedule_simtime() != 0) return "the simulation has started";
++      for (auto&item : clocks_) {
++	    auto&clock = item.second;
++	    clock.delay = 0;
++	    for (auto&data : clock.data)
++		  for (auto&window : data.second.edge) {
++			if (!window.choose()) return "a window is empty";
++			clock.delay = std::max(clock.delay, -window.value);
++		  }
++	    for (auto&control : clock.control) {
++		  if (!control.second.offset.choose()) return "a window is empty";
++		  clock.delay = std::max(clock.delay, control.second.offset.value);
++	    }
++
++	    if (!usable_(clock.stream, clock.delay, clock.delay))
++		  return "the clock cannot be delayed";
++	    for (auto&data : clock.data)
++		  if (!usable_(data.second.stream, clock.delay + data.second.edge[0].value,
++			       clock.delay + data.second.edge[1].value))
++			return "the data cannot be delayed";
++	    for (auto&control : clock.control) {
++		  const offset_t delay = clock.delay - control.second.offset.value;
++		  if (!usable_(control.second.stream, delay, delay))
++			return "the control cannot be delayed";
++	    }
++      }
++      return nullptr;
++}
++
++void tchk_exact_solver::set_(vvp_fun_tchk_delay*stream, offset_t rise, offset_t fall)
++{
++      if (!stream) return;
++      tchk_exact_delays delays;
++      delays.rise = rise;
++      delays.fall = fall;
++      stream->set_exact(delays);
++}
++
++// Give the edges at the start of the simulation their delays as well.
++template <class T> void tchk_exact_solver::restart_(T*fun, vvp_time64_t reference,
++						    vvp_time64_t data)
++{
++      if (fun->have_reference_) schedule_exact_edge(fun, true, reference);
++      if (fun->have_data_) schedule_exact_edge(fun, false, data);
++      fun->have_reference_ = false;
++      fun->have_data_ = false;
++}
++
++void tchk_exact_solver::apply()
++{
++      for (auto&item : clocks_) {
++	    auto&clock = item.second;
++	    set_(clock.stream, clock.delay, clock.delay);
++	    for (auto&data : clock.data)
++		  set_(data.second.stream, clock.delay + data.second.edge[0].value,
++		       clock.delay + data.second.edge[1].value);
++	    for (auto&control : clock.control)
++		  set_(control.second.stream, clock.delay - control.second.offset.value,
++		       clock.delay - control.second.offset.value);
++
++	    for (auto*fun : clock.setuphold) {
++		  fun->exact = true;
++		  fun->exact_clock_ = clock.delay;
++		  fun->exact_data_ = clock.delay +
++			clock.data[fun->vpi_tchk->data_].edge[fun->data_edge_ < 0].value;
++		  fun->setup_limit_ = fun->requested[0].ticks;
++		  fun->negative_setup = fun->requested[0].negative;
++		  fun->hold_limit_ = fun->requested[1].ticks;
++		  fun->negative_hold = fun->requested[1].negative;
++		  restart_(fun, fun->exact_clock_, fun->exact_data_);
++	    }
++	    for (auto*fun : clock.recrem) {
++		  fun->exact = true;
++		  fun->exact_clock_ = clock.delay;
++		  fun->exact_control_ = clock.delay -
++			clock.control[fun->vpi_tchk->reference_].offset.value;
++		  fun->recovery_limit_ = fun->requested[0].ticks;
++		  fun->negative_recovery = fun->requested[0].negative;
++		  fun->removal_limit_ = fun->requested[1].ticks;
++		  fun->negative_removal = fun->requested[1].negative;
++		  restart_(fun, fun->exact_control_, fun->exact_clock_);
++	    }
++      }
++}
++
++const char* tchk_apply_exact(__vpiScope*scope)
++{
++      tchk_exact_solver solver;
++      if (const char*error = solver.collect(scope)) return error;
++      if (const char*error = solver.solve()) return error;
++      solver.apply();
++      return nullptr;
++}
+diff --git a/vvp/tchk.h b/vvp/tchk.h
+index 8e2eb7992..953946c24 100644
+--- a/vvp/tchk.h
++++ b/vvp/tchk.h
+@@ -151,6 +151,30 @@ struct vvp_recrem_group {
+       vvp_net_t*raw_control;
+ };
+ 
++/*
++ * Exact signed limits.
++ *
++ * With the usual scheme all users of a data signal share one delayed copy,
++ * and some combinations of negative limits cannot be met. In particular, the
++ * windows for rising and falling data of a latch often need different data
++ * delays. The exact scheme finds a delay for the clock, for each asynchronous
++ * control, and for rising and for falling data, so that in the delayed time
++ * every window contains the clock edge:
++ *
++ *     -HOLD < data - clock < SETUP,  -RECOVERY < clock - control < REMOVAL
++ *
++ * That is possible if each window with a negative limit contains a tick. The
++ * cell gets the delayed signals and so stores the correct value, and the
++ * checks are exact.
++ */
++struct tchk_exact_delays {
++      vvp_time64_t rise = 0, fall = 0;
++};
++
++// Solve and apply the requested limits of all the $setuphold and $recrem
++// checks in the scope. Return nil, or the reason why nothing was changed.
++extern const char* tchk_apply_exact(__vpiScope*scope);
++
+ /* A combined declaration is one observable timing check, with independent
+  * reference/data histories and recovery/removal limits. */
+ class vvp_fun_tchk_recrem : public vvp_net_fun_t {
+@@ -171,7 +195,15 @@ class vvp_fun_tchk_recrem : public vvp_net_fun_t {
+       const char* configure(tchk_limit recovery, tchk_limit removal, bool signed_request);
+       void approximate_signed();
+ 
++      vvp_fun_tchk_delay*clock_stream = nullptr;
++      vvp_fun_tchk_delay*control_stream = nullptr;
++      tchk_limit requested[2] = {{0,false},{0,false}};
++      bool exact = false;
++      void exact_event(bool reference) { process_events(reference, !reference); }
++
+     private:
++      friend class tchk_exact_solver;
++      vvp_time64_t exact_clock_ = 0, exact_control_ = 0;
+       tchk_signal_pair signals_;
+       std::unique_ptr<vvp_recrem_group> startup_group_;
+       vvp_time64_t clock_shift_ = 0, control_shift_ = 0;
+@@ -196,7 +228,7 @@ class vvp_fun_tchk_recrem : public vvp_net_fun_t {
+ // timing declarations or explicitly named delayed wires receive that stream.
+ class vvp_fun_tchk_delay : public vvp_net_fun_t {
+     public:
+-      explicit vvp_fun_tchk_delay(vvp_net_t*output) : output_(output) { }
++      explicit vvp_fun_tchk_delay(vvp_net_t*output);
+       void recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t& value,
+                      vvp_context_t context) override;
+       const char* configure(const vvp_fun_tchk_setuphold*changed, vvp_time64_t setup,
+@@ -204,6 +236,11 @@ class vvp_fun_tchk_delay : public vvp_net_fun_t {
+       const char* configure_initial();
+       const char* configure_reference(vvp_fun_tchk_setuphold*changed,
+                      vvp_time64_t setup, vvp_time64_t hold, bool negative);
++      // Use separate delays for rising and falling values.
++      void set_exact(const tchk_exact_delays&delays);
++      bool can_set_exact() const;
++      void deliver_exact(struct tchk_exact_value_s*event);
++
+       std::vector<vvp_fun_tchk_setuphold*> checks;
+       std::vector<vvp_net_t*> reference_checks;
+       vvp_time64_t shift = 0;
+@@ -221,6 +258,13 @@ class vvp_fun_tchk_delay : public vvp_net_fun_t {
+       vvp_bit4_t last_raw_ = BIT4_X;
+       bool data_delivered_or_queued_ = false;
+       bool transport_started_ = false;
++      struct exact_state;
++      std::unique_ptr<exact_state> exact_;
++      void recv_exact_(vvp_bit4_t before, vvp_bit4_t after);
++      friend class tchk_exact_solver;
++
++    public:
++      ~vvp_fun_tchk_delay() override;
+ };
+ 
+ class vvp_fun_tchk_setuphold : public vvp_net_fun_t {
+@@ -248,7 +292,16 @@ class vvp_fun_tchk_setuphold : public vvp_net_fun_t {
+                      vvp_context_t) override;
+       __vpiTchkSetupHold* vpi_tchk;
+ 
++      vvp_fun_tchk_delay*clock_stream = nullptr;
++      tchk_limit requested[2] = {{0,false},{0,false}};
++      bool exact = false;
++      void exact_event(bool reference) { process_events(reference, !reference); }
++
+     private:
++      friend class tchk_exact_solver;
++      vvp_time64_t exact_clock_ = 0, exact_data_ = 0;
++      vvp_time64_t clock_delay_() const { return exact ? exact_clock_ : reference_shift; }
++      vvp_time64_t data_delay_() const { return exact ? exact_data_ : data_transport->shift; }
+       vvp_bit4_t previous_[2];
+       int reference_edge_, data_edge_;
+       unsigned condition_values_[2];
+diff --git a/vvp/vpi_priv.h b/vvp/vpi_priv.h
+index c980e5839..356b74e98 100644
+--- a/vvp/vpi_priv.h
++++ b/vvp/vpi_priv.h
+@@ -767,6 +767,7 @@ class __vpiTchkRecRem : public __vpiHandle {
+       vpiHandle vpi_handle(int code) override;
+       void vpi_get_delays(p_vpi_delay delays) override;
+       void vpi_put_delays(p_vpi_delay delays) override;
++      vvp_fun_tchk_recrem* exact_function() const { return fun_; }
+       vpiHandle reference_, data_, notifier_;
+       vpiHandle reference_condition_, data_condition_;
+       unsigned reference_condition_mode_, data_condition_mode_;
+@@ -795,6 +796,7 @@ class __vpiTchkSetupHold : public __vpiHandle {
+       vpiHandle vpi_handle(int code) override;
+       void vpi_get_delays(p_vpi_delay delays) override;
+       void vpi_put_delays(p_vpi_delay delays) override;
++      vvp_fun_tchk_setuphold* exact_function() const { return fun_; }
+       vpiHandle reference_, data_, notifier_;
+       vpiHandle data_bit_ = nullptr;
+       vpiHandle reference_condition_, data_condition_;
+diff --git a/vvp/vpi_tchk.cc b/vvp/vpi_tchk.cc
+index 1ea6991f0..82eb8bc0f 100644
+--- a/vvp/vpi_tchk.cc
++++ b/vvp/vpi_tchk.cc
+@@ -446,6 +446,29 @@ static bool decode_tchk_pair(p_vpi_delay delays, __vpiScope*scope, int kind,
+       return true;
+ }
+ 
++/*
++ * The SDF annotator asks for exact limits in two steps, marked by the
++ * append_flag. It gives the limits of each check in the instance (1), and
++ * then has them applied together (2). If that is not possible nothing
++ * changes, which the annotator sees when it reads the limits back.
++ */
++template <class T> static bool put_exact_limits(p_vpi_delay delays, __vpiScope*scope,
++						int kind, T*fun)
++{
++      if (!delays || delays->append_flag == 0) return false;
++      if (delays->append_flag == 2) {
++	    tchk_apply_exact(scope);
++	    return true;
++      }
++      if (delays->no_of_delays != 2 || !delays->da) return true;
++      tchk_limit pair[2];
++      if (decode_tchk_pair(delays, scope, kind, true, true, pair)) {
++	    fun->requested[0] = pair[0];
++	    fun->requested[1] = pair[1];
++      }
++      return true;
++}
++
+ void __vpiTchkRecRem::vpi_get_delays(p_vpi_delay delays)
+ {
+       get_tchk_pair(delays, scope_, {fun_->recovery_limit_, fun_->negative_recovery},
+@@ -454,6 +477,12 @@ void __vpiTchkRecRem::vpi_get_delays(p_vpi_delay delays)
+ 
+ void __vpiTchkRecRem::vpi_put_delays(p_vpi_delay delays)
+ {
++      if (put_exact_limits(delays, scope_, vpiRecrem, fun_)) return;
++      if (fun_->exact) {
++	    vpi_printf("VPI ERROR: the limits in %s depend on each other and cannot "
++		       "be changed one by one\n", scope_->vpi_get_str(vpiFullName));
++	    return;
++      }
+       if (!delays || delays->no_of_delays != 2 || !delays->da ||
+           delays->mtm_flag || delays->append_flag || delays->pulsere_flag) return;
+       if (fun_->static_signed()) {
+@@ -529,6 +558,12 @@ void __vpiTchkSetupHold::vpi_get_delays(p_vpi_delay delays)
+ 
+ void __vpiTchkSetupHold::vpi_put_delays(p_vpi_delay delays)
+ {
++      if (put_exact_limits(delays, scope_, vpiSetupHold, fun_)) return;
++      if (fun_->exact) {
++	    vpi_printf("VPI ERROR: the limits in %s depend on each other and cannot "
++		       "be changed one by one\n", scope_->vpi_get_str(vpiFullName));
++	    return;
++      }
+       if (!delays || delays->no_of_delays != 2 || !delays->da ||
+           delays->mtm_flag || delays->append_flag || delays->pulsere_flag) return;
+       // Replacing this static negative limit can require a different clock
+diff --git a/vvp/vvp.man.in b/vvp/vvp.man.in
+index a36ea888c..e68df7370 100644
+--- a/vvp/vvp.man.in
++++ b/vvp/vvp.man.in
+@@ -153,6 +153,12 @@ to print information about the annotation.
+ .B -sdf-verbose
+ This is shorthand for \-sdf\-info \-sdf\-warn.
+ 
++.TP 8
++.B -sdf-exact
++Use the exact signed limits of $setuphold and $recrem checks from an SDF
++file, by giving each cell its own delays for the clock, the asynchronous
++controls, and for rising and falling data.
++
+ .TP 8
+ .B +pulse_r/\fIN\fR, \fB+pulse_e/\fIN\fR
+ Set the reject and error limit of module paths to N percent of the path
+-- 
+2.43.0
+

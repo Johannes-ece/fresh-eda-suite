@@ -134,9 +134,10 @@ The Nix base (compilers, libraries, the recipes we start from) is the `nixpkgs` 
 - A patch that stops applying to a new head is rebased on its fork branch first, then
   refreshed here.
 
-Current queue: [`patches/iverilog`](patches/iverilog), the seven commits of the fork branch
-`claude/sdf-speed-2` for faster SDF gate-level simulation (the first two are also
-[steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131)), and
+Current queue: [`patches/iverilog`](patches/iverilog), the 19 commits of the fork branch
+`claude/sdf-speed-3` for SDF gate-level simulation: speed-ups, timing check messages, pulse
+limits, `+notimingchecks` and the vvp option `-sdf-exact` (the first two were also proposed in
+[steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131), closed), and
 [`patches/openroad`](patches/openroad), the three detailed-router and DRC commits of the fork
 branch `claude/speedup-master`, which sits on the locked OpenROAD commit, and
 [`patches/opensta`](patches/opensta), the six timing-search commits of the OpenSTA fork branch

@@ -1,30 +1,22 @@
-From b9d782eb1abfaf5ce9d88ad38b08a33280234533 Mon Sep 17 00:00:00 2001
+From c80747ab5437b292ea63822fac4a35d2de115b61 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 17:38:52 +0000
-Subject: [PATCH 7/7] vvp: look up combinational UDP outputs in a table
+Subject: [PATCH 07/19] vvp: look up combinational UDP outputs in a table
 Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
 
 A combinational UDP matched its inputs against every row of its table
 on each input change. For devices with up to six inputs, fill a table
 indexed by the state of each input (0, 1, x or no value yet) from that
 same row matching when the table is compiled, and look the output up
 instead. The result is the same by construction.
-
-Gate-level cell libraries use UDPs for muxes and similar cells, and
-module path conditions are implemented as UDPs. On a gate-level SDF
-replay this saves about 10% of the CPU time (three runs each); the
-output and log are byte-identical.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
 ---
  vvp/udp.cc | 38 +++++++++++++++++++++++++++++++++++++-
  vvp/udp.h  |  9 +++++++++
  2 files changed, 46 insertions(+), 1 deletion(-)
 
 diff --git a/vvp/udp.cc b/vvp/udp.cc
-index 43e7b385..193b7b22 100644
+index 43e7b3856..193b7b22d 100644
 --- a/vvp/udp.cc
 +++ b/vvp/udp.cc
 @@ -190,7 +190,15 @@ vvp_bit4_t vvp_udp_comb_s::calculate_output(const udp_levels_table&cur,
@@ -80,7 +72,7 @@ index 43e7b385..193b7b22 100644
  
  vvp_udp_seq_s::vvp_udp_seq_s(const char*label, char*name__,
 diff --git a/vvp/udp.h b/vvp/udp.h
-index 3f842a4d..b3595c9f 100644
+index 3f842a4d3..b3595c9f1 100644
 --- a/vvp/udp.h
 +++ b/vvp/udp.h
 @@ -25,6 +25,8 @@

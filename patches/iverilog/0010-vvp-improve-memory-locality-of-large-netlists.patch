@@ -1,0 +1,330 @@
+From cc2197d581e38759217be45b024ff640e70ae92e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 21:44:07 +0000
+Subject: [PATCH 10/19] vvp: improve memory locality of large netlists
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
+In a large gate-level simulation, values visit nets that are scattered
+over hundreds of megabytes.
+
+- give each net a cache line of its own
+- allocate nets, functors and filters in 2 MB chunks and ask for huge
+  pages, where the system leaves that to the process (Linux madvise)
+- share one BUFT device, which has no state. With -ginterconnect there
+  is one on every port
+- prefetch the next receiver of a value, the first receiver while the
+  filter runs, and what the next event will use
+
+The order of events does not change.
+---
+ vvp/delay.cc     |  4 ++--
+ vvp/logic.cc     |  8 ++++++++
+ vvp/permaheap.cc | 21 ++++++++++++++++++++-
+ vvp/permaheap.h  | 10 +++++++++-
+ vvp/schedule.cc  | 29 ++++++++++++++++++++++++++---
+ vvp/schedule.h   |  5 +++--
+ vvp/vvp_net.cc   | 22 ++++++++++++++++++++--
+ vvp/vvp_net.h    | 13 +++++++++++++
+ 8 files changed, 101 insertions(+), 11 deletions(-)
+
+diff --git a/vvp/delay.cc b/vvp/delay.cc
+index 11b299076..843346d1b 100644
+--- a/vvp/delay.cc
++++ b/vvp/delay.cc
+@@ -765,7 +765,7 @@ void vvp_fun_modpath::scalar_request_(vvp_bit4_t value, vvp_time64_t delay,
+                             : scalar_->pending.back()->target;
+       if (value != base) {
+ 	    auto*event = new modpath_scalar_event(this, value, due);
+-	    schedule_generic(event, delay, false, true, true);
++	    schedule_generic(event, delay, false, true, true, net_->out_.ptr());
+       }
+ 
+       // The input changes even if no corresponding output event survives.
+@@ -1590,7 +1590,7 @@ bool vvp_fun_intermodpath::receive_scalar(vvp_scalar_t drive,
+             if (drive.value() != projected.value()) {
+                   auto*event = new intermodpath_scalar_event(this, drive, due);
+                   if (!word || !word->join(event))
+-                        schedule_generic(event, delay, false, true, true);
++                        schedule_generic(event, delay, false, true, true, net_->out_.ptr());
+                   return false;
+             }
+       }
+diff --git a/vvp/logic.cc b/vvp/logic.cc
+index f2a534019..be1a50da8 100644
+--- a/vvp/logic.cc
++++ b/vvp/logic.cc
+@@ -612,7 +612,15 @@ void compile_functor(char*label, char*type, unsigned width,
+ 	    strength_aware = true;
+ 
+       } else if (strcmp(type, "BUFT") == 0) {
++#ifndef CHECK_WITH_VALGRIND
++	      // The device has no state and gets its net with each value,
++	      // so all of them can share one object, which stays in the
++	      // cache. There is one on every port with -ginterconnect.
++	    static vvp_fun_buft*shared_buft = new vvp_fun_buft();
++	    obj = shared_buft;
++#else
+ 	    obj = new vvp_fun_buft();
++#endif
+ 
+       } else if (strcmp(type, "BUFZ") == 0) {
+ 	    obj = new vvp_fun_bufz();
+diff --git a/vvp/permaheap.cc b/vvp/permaheap.cc
+index 3a19efcf5..786a1d663 100644
+--- a/vvp/permaheap.cc
++++ b/vvp/permaheap.cc
+@@ -18,8 +18,27 @@
+  */
+ 
+ # include  "permaheap.h"
++# include  <cstdlib>
++# include  <new>
++#if defined(__linux__)
++# include  <sys/mman.h>
++#endif
+ # include  <cassert>
+ 
++void* permaheap_chunk(size_t size)
++{
++      void*res = 0;
++#if defined(__linux__)
++      if (posix_memalign(&res, size, size) != 0) throw std::bad_alloc();
++# if defined(MADV_HUGEPAGE)
++      madvise(res, size, MADV_HUGEPAGE);
++# endif
++#else
++      res = ::new char[size];
++#endif
++      return res;
++}
++
+ permaheap::permaheap()
+ {
+       chunk_ptr_ = initial_chunk_.bytes;
+@@ -36,7 +55,7 @@ void* permaheap::alloc(size_t size)
+       assert(size <= CHUNK_SIZE);
+ 
+       if (size > chunk_remaining_) {
+-	    chunk_ptr_ = ::new char[CHUNK_SIZE];
++	    chunk_ptr_ = static_cast<char*>(permaheap_chunk(CHUNK_SIZE));
+ 	    chunk_remaining_ = CHUNK_SIZE;
+ 	    heap_total_ += CHUNK_SIZE;
+       }
+diff --git a/vvp/permaheap.h b/vvp/permaheap.h
+index 0eb9707e5..a7aac331d 100644
+--- a/vvp/permaheap.h
++++ b/vvp/permaheap.h
+@@ -26,6 +26,14 @@
+ # include  <cstddef>
+ #endif
+ 
++/*
++ * Get memory that is never freed, aligned to its (power of 2) size, and
++ * ask for huge pages if the system lets a process choose. A large design
++ * is hundreds of megabytes of small objects that are visited in no
++ * particular order, so address translation misses are costly.
++ */
++extern void* permaheap_chunk(size_t size);
++
+ class permaheap {
+ 
+     public:
+@@ -37,7 +45,7 @@ class permaheap {
+       size_t heap_total() const { return heap_total_; }
+ 
+     private:
+-      enum { INITIAL_CHUNK_SIZE = 512*1024, CHUNK_SIZE=256*1024 };
++      enum { INITIAL_CHUNK_SIZE = 512*1024, CHUNK_SIZE = 2*1024*1024 };
+ 
+       union {
+ 	    void*align;
+diff --git a/vvp/schedule.cc b/vvp/schedule.cc
+index acf54401c..88b8fc561 100644
+--- a/vvp/schedule.cc
++++ b/vvp/schedule.cc
+@@ -56,7 +56,11 @@ unsigned long count_time_events = 0;
+  * event.
+  */
+ struct event_s {
++      event_s() : next(0), hint() { }
+       struct event_s*next;
++	// Addresses that the event will use, for prefetching only. They
++	// are never dereferenced.
++      const void*hint[2];
+       virtual ~event_s() { }
+       virtual void run_run(void) =0;
+ 
+@@ -216,7 +220,7 @@ inline void* assign_vector4_event_s::operator new(size_t size)
+       return assign4_heap.alloc_slab();
+ }
+ 
+-void assign_vector4_event_s::operator delete(void*dptr)
++inline void assign_vector4_event_s::operator delete(void*dptr)
+ {
+       assign4_heap.free_slab(dptr);
+ }
+@@ -1104,11 +1108,14 @@ void schedule_del_thr(vthread_t thr)
+ }
+ 
+ void schedule_generic(vvp_gen_event_t obj, vvp_time64_t delay,
+-		      bool sync_flag, bool ro_flag, bool delete_when_done)
++		      bool sync_flag, bool ro_flag, bool delete_when_done,
++		      const void*hint)
+ {
+       struct generic_event_s*cur = new generic_event_s;
+ 
+       cur->obj = obj;
++      cur->hint[0] = obj;
++      cur->hint[1] = hint;
+       cur->delete_obj_when_done = delete_when_done;
+       schedule_event_(cur, delay,
+ 		      sync_flag? (ro_flag?SEQ_ROSYNC:SEQ_RWSYNC) : SEQ_ACTIVE);
+@@ -1119,11 +1126,13 @@ void schedule_generic(vvp_gen_event_t obj, vvp_time64_t delay,
+ 
+ static bool sim_started;
+ 
+-void schedule_functor(vvp_gen_event_t obj)
++void schedule_functor(vvp_gen_event_t obj, const void*hint)
+ {
+       struct generic_event_s*cur = new generic_event_s;
+ 
+       cur->obj = obj;
++      cur->hint[0] = obj;
++      cur->hint[1] = hint;
+       cur->delete_obj_when_done = false;
+       if (!sim_started) {
+             schedule_init_event(cur);
+@@ -1337,6 +1346,20 @@ void schedule_simulate(void)
+ 		  ctim->active->next = cur->next;
+ 	    }
+ 
++	      // Load what the next event needs while this one runs. In gate
++	      // level simulation most times hold only a few events, so look
++	      // in the next time as well. New events can still come first;
++	      // this is only a hint.
++	    {
++		  const struct event_s*soon = ctim->active ? ctim->active->next
++			: ctim->next && ctim->next->active ? ctim->next->active->next : 0;
++		  if (soon) {
++			vvp_prefetch(soon->hint[0]);
++			vvp_prefetch(soon->hint[1]);
++			vvp_prefetch(soon->next);
++		  }
++	    }
++
+ 	    if (schedule_single_step_flag) {
+ 		  cur->single_step_display();
+ 		  schedule_stopped_flag = true;
+diff --git a/vvp/schedule.h b/vvp/schedule.h
+index 59774f45c..3b77d4868 100644
+--- a/vvp/schedule.h
++++ b/vvp/schedule.h
+@@ -146,7 +146,8 @@ typedef struct vvp_gen_event_s *vvp_gen_event_t;
+ 
+ extern void schedule_generic(vvp_gen_event_t obj, vvp_time64_t delay,
+ 			     bool sync_flag, bool ro_flag =true,
+-			     bool delete_obj_when_done =false);
++			     bool delete_obj_when_done =false,
++			     const void*prefetch_hint =0);
+ 
+ /* Create a functor output event. This is placed in the pre-simulation
+  * event queue if the scheduler is still processing pre-simulation
+@@ -155,7 +156,7 @@ extern void schedule_generic(vvp_gen_event_t obj, vvp_time64_t delay,
+  * the vvp_get_event_s object. The object is never referenced by the
+  * scheduler after the run method is called.
+ */
+-extern void schedule_functor(vvp_gen_event_t obj);
++extern void schedule_functor(vvp_gen_event_t obj, const void*prefetch_hint =0);
+ 
+ extern void schedule_at_start_of_simtime(vvp_gen_event_t obj, vvp_time64_t delay);
+ extern void schedule_at_end_of_simtime(vvp_gen_event_t obj, vvp_time64_t delay);
+diff --git a/vvp/vvp_net.cc b/vvp/vvp_net.cc
+index 9e5e99471..9c9a3b2ca 100644
+--- a/vvp/vvp_net.cc
++++ b/vvp/vvp_net.cc
+@@ -52,9 +52,12 @@ permaheap vvp_net_fun_t::heap_;
+ permaheap vvp_net_fil_t::heap_;
+ 
+ // Allocate around 1Megabyte/chunk.
+-static const size_t VVP_NET_CHUNK = 1024*1024/sizeof(vvp_net_t);
+-static vvp_net_t*vvp_net_alloc_table = NULL;
++// Each net takes a cache line of its own, so that visiting a net loads one
++// line and not two.
++static const size_t VVP_NET_STRIDE = 64;
++static const size_t VVP_NET_CHUNK = 2*1024*1024/VVP_NET_STRIDE;
+ #ifdef CHECK_WITH_VALGRIND
++static vvp_net_t*vvp_net_alloc_table = NULL;
+ static vvp_net_t **vvp_net_pool = NULL;
+ static unsigned vvp_net_pool_count = 0;
+ #endif
+@@ -67,6 +70,20 @@ size_t size_vvp_nets = 0;
+ void* vvp_net_t::operator new (size_t size)
+ {
+       assert(size == sizeof(vvp_net_t));
++#ifndef CHECK_WITH_VALGRIND
++      static_assert(sizeof(vvp_net_t) <= VVP_NET_STRIDE, "vvp_net_t is too large");
++      static char*net_chunk = 0;
++      if (vvp_net_alloc_remaining == 0) {
++	    net_chunk = static_cast<char*>(permaheap_chunk(VVP_NET_CHUNK*VVP_NET_STRIDE));
++	    vvp_net_alloc_remaining = VVP_NET_CHUNK;
++	    size_vvp_nets += VVP_NET_CHUNK*VVP_NET_STRIDE;
++      }
++      void*net = net_chunk;
++      net_chunk += VVP_NET_STRIDE;
++      vvp_net_alloc_remaining -= 1;
++      count_vvp_nets += 1;
++      return net;
++#else
+       if (vvp_net_alloc_remaining == 0) {
+ 	    vvp_net_alloc_table = ::new vvp_net_t[VVP_NET_CHUNK];
+ 	    vvp_net_alloc_remaining = VVP_NET_CHUNK;
+@@ -91,6 +108,7 @@ void* vvp_net_t::operator new (size_t size)
+       vvp_net_alloc_remaining -= 1;
+       count_vvp_nets += 1;
+       return return_this;
++#endif
+ }
+ 
+ #ifdef CHECK_WITH_VALGRIND
+diff --git a/vvp/vvp_net.h b/vvp/vvp_net.h
+index 7157c275a..82519af6f 100644
+--- a/vvp/vvp_net.h
++++ b/vvp/vvp_net.h
+@@ -1158,6 +1158,15 @@ template <class T> std::ostream& operator << (std::ostream&out, vvp_sub_pointer_
+  * methods of the vvp_net_t class are similar, but they follow the
+  * output, possibly filtered, from the vvp_net_t.
+  */
++static inline void vvp_prefetch(const void*ptr)
++{
++#if defined(__GNUC__)
++      __builtin_prefetch(ptr);
++#else
++      (void)ptr;
++#endif
++}
++
+ class vvp_net_t {
+     public:
+       vvp_net_t();
+@@ -1584,6 +1593,9 @@ inline void vvp_send_vec4(vvp_net_ptr_t ptr, const vvp_vector4_t&val, vvp_contex
+ {
+       while (class vvp_net_t*cur = ptr.ptr()) {
+ 	    vvp_net_ptr_t next_val = cur->port[ptr.port()];
++	      // The receivers are scattered in memory. Start loading the
++	      // next one while this one handles the value.
++	    vvp_prefetch(next_val.ptr());
+ 
+ 	    if (cur->fun)
+ 		  cur->fun->recv_vec4(ptr, val, context);
+@@ -1672,6 +1684,7 @@ inline void vvp_net_t::send_vec4(const vvp_vector4_t&val, vvp_context_t context)
+ 	    return;
+       }
+ 
++      vvp_prefetch(out_.ptr());
+       vvp_vector4_t rep;
+       switch (fil->filter_vec4(val, rep, 0, val.size())) {
+ 	  case vvp_net_fil_t::STOP:
+-- 
+2.43.0
+

@@ -1,0 +1,2758 @@
+From d3b16485f65c0ddd5ab00b8de17d85c8bbb2f01f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:42:10 +0000
+Subject: [PATCH 16/19] Support pulse limits of module paths and INTERCONNECT
+ delays
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
+PATHPULSE$ specparams and the SDF entries PATHPULSE and PATHPULSEPERCENT
+were parsed and ignored without a word, so every pulse shorter than the
+path delay disappeared. Implement them: a pulse shorter than the reject
+limit is removed, and one shorter than the error limit comes out as x
+from its leading to its trailing edge.
+
+- PATHPULSE$ and PATHPULSE$in$out set the limits in a specify block. The
+  form with ports is preferred.
+- The SDF entries replace them, for one path or for all paths of a cell.
+- +pulse_r/N and +pulse_e/N set the default limits in percent of the
+  delay, and +pulse_int_r/N and +pulse_int_e/N those of INTERCONNECT.
+- No limit is larger than the delay. Without any of these both limits are
+  the delay, as before.
+
+The limits are part of the ivl_target API as ivl_path_pulse_limits(), and
+the vlog95 target writes them. Paths to vector outputs give a message that
+the limits are not supported.
+---
+ Documentation/usage/vvp_flags.rst             |  33 ++
+ Module.h                                      |   4 +
+ PSpec.h                                       |   9 +-
+ elaborate.cc                                  |  64 ++-
+ ivl.def                                       |   1 +
+ ivl_target.h                                  |   7 +
+ .../pathpulse_interconnect-vvp-stdout.gold    |   7 +
+ .../pathpulse_limits-vlog95-vvp-stdout.gold   | 357 ++++++++++++++++
+ ivtest/gold/pathpulse_limits-vvp-stdout.gold  | 357 ++++++++++++++++
+ .../pathpulse_percent-vlog95-vvp-stdout.gold  | 389 ++++++++++++++++++
+ ivtest/gold/pathpulse_percent-vvp-stdout.gold | 389 ++++++++++++++++++
+ ivtest/gold/pathpulse_sdf-vvp-stdout.gold     |  11 +
+ ivtest/ivltests/pathpulse_interconnect.sdf    |   4 +
+ ivtest/ivltests/pathpulse_interconnect.v      |  19 +
+ ivtest/ivltests/pathpulse_limits.v            |  46 +++
+ ivtest/ivltests/pathpulse_sdf.sdf             |   5 +
+ ivtest/ivltests/pathpulse_sdf.v               |   6 +
+ ivtest/regress-vvp.list                       |   4 +
+ ivtest/vvp_tests/pathpulse_interconnect.json  |   7 +
+ ivtest/vvp_tests/pathpulse_limits.json        |   9 +
+ ivtest/vvp_tests/pathpulse_percent.json       |  10 +
+ ivtest/vvp_tests/pathpulse_sdf.json           |   6 +
+ netlist.h                                     |   9 +
+ parse.y                                       |   9 +-
+ pform.cc                                      |  15 +
+ pform.h                                       |   4 +
+ t-dll-api.cc                                  |  10 +
+ t-dll.cc                                      |   3 +
+ t-dll.h                                       |   2 +
+ tgt-vlog95/scope.c                            |  39 ++
+ tgt-vvp/modpath.c                             |   5 +
+ vpi/sdf_parse.y                               |  36 +-
+ vpi/sdf_priv.h                                |   6 +
+ vpi/sys_sdf.c                                 |  74 ++++
+ vvp/compile.cc                                |  11 +-
+ vvp/delay.cc                                  | 148 ++++++-
+ vvp/delay.h                                   |  37 +-
+ vvp/vvp.man.in                                |   8 +
+ 38 files changed, 2119 insertions(+), 41 deletions(-)
+ create mode 100644 ivtest/gold/pathpulse_interconnect-vvp-stdout.gold
+ create mode 100644 ivtest/gold/pathpulse_limits-vlog95-vvp-stdout.gold
+ create mode 100644 ivtest/gold/pathpulse_limits-vvp-stdout.gold
+ create mode 100644 ivtest/gold/pathpulse_percent-vlog95-vvp-stdout.gold
+ create mode 100644 ivtest/gold/pathpulse_percent-vvp-stdout.gold
+ create mode 100644 ivtest/gold/pathpulse_sdf-vvp-stdout.gold
+ create mode 100644 ivtest/ivltests/pathpulse_interconnect.sdf
+ create mode 100644 ivtest/ivltests/pathpulse_interconnect.v
+ create mode 100644 ivtest/ivltests/pathpulse_limits.v
+ create mode 100644 ivtest/ivltests/pathpulse_sdf.sdf
+ create mode 100644 ivtest/ivltests/pathpulse_sdf.v
+ create mode 100644 ivtest/vvp_tests/pathpulse_interconnect.json
+ create mode 100644 ivtest/vvp_tests/pathpulse_limits.json
+ create mode 100644 ivtest/vvp_tests/pathpulse_percent.json
+ create mode 100644 ivtest/vvp_tests/pathpulse_sdf.json
+
+diff --git a/Documentation/usage/vvp_flags.rst b/Documentation/usage/vvp_flags.rst
+index 760d49ae3..fa09f663c 100644
+--- a/Documentation/usage/vvp_flags.rst
++++ b/Documentation/usage/vvp_flags.rst
+@@ -137,6 +137,39 @@ arguments to control aspects of SDF support.
+ 
+   Print warnings and info messages.
+ 
++Pulse Limits
++^^^^^^^^^^^^
++
++A pulse on the input of a module path does not come out if it is shorter than
++the reject limit of the path. If it is not, but is shorter than the error limit,
++the output is ``x`` for the length of the pulse. By default both limits are the
++delay of the path, so all pulses shorter than the delay disappear.
++
++These arguments set the limits for paths compiled with ``-gspecify``. They are
++percentages of the path delay, from 0 to 100. A limit that is not given is 100,
++and an error limit below the reject limit is raised to it.
++
++* +pulse_r/<percent>
++
++  Set the reject limit of module paths.
++
++* +pulse_e/<percent>
++
++  Set the error limit of module paths.
++
++* +pulse_int_r/<percent>, +pulse_int_e/<percent>
++
++  Set the limits of SDF INTERCONNECT delays.
++
++For example, ``+pulse_r/0 +pulse_e/100`` shows every pulse that is too short
++as ``x``, to find glitches that the default hides.
++
++The limits of single paths are taken from ``PATHPULSE$`` specparams, and from
++PATHPULSE and PATHPULSEPERCENT entries in an SDF file. SDF limits replace those
++of specparams, and both replace the percentages above. No limit is ever larger
++than the delay. Limits are not supported for paths to vector outputs. The
++``pulsestyle_ondetect`` and ``showcancelled`` declarations are ignored.
++
+ Timing Checks
+ ^^^^^^^^^^^^^
+ 
+diff --git a/Module.h b/Module.h
+index 8115cc502..b5d61e06a 100644
+--- a/Module.h
++++ b/Module.h
+@@ -123,6 +123,10 @@ class Module : public PScopeExtra, public PNamedItem {
+ 	   are enforced by the parser. */
+       std::map<perm_string,param_expr_t*>specparams;
+ 
++	/* The PATHPULSE$ specparams, by their complete name. The values
++	   are the reject limit and the error limit, which may be nil. */
++      std::map<std::string,std::pair<PExpr*,PExpr*>> pathpulses;
++
+ 	/* The module also has defparam assignments which don't create
+ 	   new parameters within the module, but may be used to set
+ 	   values within this module (when instantiated) or in other
+diff --git a/PSpec.h b/PSpec.h
+index 72547c961..2ba693f80 100644
+--- a/PSpec.h
++++ b/PSpec.h
+@@ -21,6 +21,7 @@
+ 
+ # include  "LineInfo.h"
+ # include  "pform_types.h"
++# include  <cstdint>
+ # include  <vector>
+ # include  <list>
+ 
+@@ -62,10 +63,16 @@ class PSpecPath  : public LineInfo {
+ 		char polarity, bool full_flag);
+       ~PSpecPath() override;
+ 
+-      void elaborate(class Design*des, class NetScope*scope) const;
++      void elaborate(class Design*des, class NetScope*scope,
++		     const class Module*mod) const;
+ 
+       void dump(std::ostream&out, unsigned ind) const;
+ 
++    private:
++      bool elaborate_pulse_limits_(class Design*des, class NetScope*scope,
++				   const class Module*mod,
++				   uint64_t&reject, uint64_t&error) const;
++
+     public:
+ 	// Condition expression, if present.
+       bool conditional;
+diff --git a/elaborate.cc b/elaborate.cc
+index 2d6bcb1fe..6ce514a94 100644
+--- a/elaborate.cc
++++ b/elaborate.cc
+@@ -8347,7 +8347,61 @@ static bool constant_packed_bit(Design*des, NetScope*scope, const name_component
+       return true;
+ }
+ 
+-void PSpecPath::elaborate(Design*des, NetScope*scope) const
++/*
++ * Evaluate a time in a specify block, scaled to the precision of the scope.
++ */
++static bool elab_specify_time(Design*des, NetScope*scope, PExpr*exp,
++			      const LineInfo&loc, const char*what, uint64_t&value)
++{
++      NetExpr*cur = elab_and_eval(des, scope, exp, -1);
++      bool rc = true;
++      value = 0;
++      if (const NetEConst*con = dynamic_cast<NetEConst*>(cur)) {
++	    value = des->scale_to_precision(con->value().as_ulong64(), scope);
++      } else if (const NetECReal*rcon = dynamic_cast<NetECReal*>(cur)) {
++	    value = get_scaled_time_from_real(des, scope, rcon);
++      } else {
++	    cerr << loc.get_fileline() << ": error: " << what
++		 << " must be constant." << endl;
++	    des->errors += 1;
++	    rc = false;
++      }
++      delete cur;
++      return rc;
++}
++
++/*
++ * Find the PATHPULSE$ specparam for a module path. The specific form names
++ * the first input and the first output of the path declaration, and counts
++ * for all the paths it declares. Otherwise use the one for all paths.
++ */
++bool PSpecPath::elaborate_pulse_limits_(Design*des, NetScope*scope,
++					const Module*mod,
++					uint64_t&reject, uint64_t&error) const
++{
++      if (mod->pathpulses.empty() || src.empty() || dst.empty()) return false;
++      std::string name = std::string("PATHPULSE$") + src[0].name.str()
++	    + "$" + dst[0].name.str();
++      auto cur = mod->pathpulses.find(name);
++      if (cur == mod->pathpulses.end()) cur = mod->pathpulses.find("PATHPULSE$");
++      if (cur == mod->pathpulses.end()) return false;
++
++      if (!elab_specify_time(des, scope, cur->second.first, *this,
++			     "PATHPULSE$ reject limit", reject)) return false;
++      error = reject;
++      if (cur->second.second &&
++	  !elab_specify_time(des, scope, cur->second.second, *this,
++			     "PATHPULSE$ error limit", error)) return false;
++      if (error < reject) {
++	    cerr << get_fileline() << ": warning: The error limit of "
++		 << cur->first << " is smaller than its reject limit; "
++		 << "using the reject limit for both." << endl;
++	    error = reject;
++      }
++      return true;
++}
++
++void PSpecPath::elaborate(Design*des, NetScope*scope, const Module*mod) const
+ {
+       uint64_t delay_value[12];
+       unsigned ndelays = 0;
+@@ -8402,6 +8456,10 @@ void PSpecPath::elaborate(Design*des, NetScope*scope) const
+ 	    break;
+       }
+ 
++      uint64_t pulse_reject = 0, pulse_error = 0;
++      const bool pulse_limits = elaborate_pulse_limits_(des, scope, mod,
++							pulse_reject, pulse_error);
++
+       NetNet*condit_sig = 0;
+       if (conditional && condition) {
+ 
+@@ -8502,6 +8560,8 @@ void PSpecPath::elaborate(Design*des, NetScope*scope) const
+ 		  if (edge <= 0) path->set_negedge();
+ 	    }
+ 
++	    if (pulse_limits) path->set_pulse_limits(pulse_reject, pulse_error);
++
+ 	    switch (ndelays) {
+ 		case 12:
+ 		  path->set_delays(delay_value[0],  delay_value[1],
+@@ -9593,7 +9653,7 @@ bool Module::elaborate(Design*des, NetScope*scope) const
+ 	    result_flag &= elaborate_behaviors_(des, scope);
+ 
+ 	      // Elaborate the specify paths of the module.
+-	    for (const auto sp : specify_paths) sp->elaborate(des, scope);
++	    for (const auto sp : specify_paths) sp->elaborate(des, scope, this);
+ 
+ 	      // Elaborate the timing checks of the module.
+ 	    for (const auto tc : timing_checks) tc->elaborate(des, scope);
+diff --git a/ivl.def b/ivl.def
+index e7f0660ab..53ffe3076 100644
+--- a/ivl.def
++++ b/ivl.def
+@@ -208,6 +208,7 @@ ivl_path_delay
+ ivl_path_destination_index
+ ivl_path_is_condit
+ ivl_path_is_parallel
++ivl_path_pulse_limits
+ ivl_path_scalar_source
+ ivl_path_scope
+ ivl_path_source
+diff --git a/ivl_target.h b/ivl_target.h
+index db62d2d30..38bc257f7 100644
+--- a/ivl_target.h
++++ b/ivl_target.h
+@@ -586,6 +586,11 @@ extern ivl_island_t ivl_branch_island(ivl_branch_t obj);
+  *    This returns true if the path is a parallel connection and
+  *    false if the path is a full connection.
+  *
++ * ivl_path_pulse_limits
++ *    If a PATHPULSE$ specparam sets limits for the path, return 1 and set
++ *    the reject and error limit, in the same units as the path delays.
++ *    Otherwise return 0, and the limits are the path delay itself.
++ *
+  * ivl_path_source_posedge
+  * ivl_path_source_negedge
+  *    These functions return true if the source is edge sensitive.
+@@ -600,6 +605,8 @@ extern ivl_signal_t ivl_path_source_bit(ivl_delaypath_t path, int*declared_index
+ extern int ivl_path_destination_index(ivl_delaypath_t path, int*declared_index);
+ extern ivl_nexus_t ivl_path_source(ivl_delaypath_t obj);
+ extern uint64_t ivl_path_delay(ivl_delaypath_t obj, ivl_path_edge_t pt);
++extern int ivl_path_pulse_limits(ivl_delaypath_t obj,
++                                 uint64_t*reject, uint64_t*error);
+ extern const char* ivl_path_condition_key(ivl_delaypath_t obj);
+ extern const char* ivl_path_condition_text(ivl_delaypath_t obj);
+ extern ivl_nexus_t ivl_path_condit(ivl_delaypath_t obj);
+diff --git a/ivtest/gold/pathpulse_interconnect-vvp-stdout.gold b/ivtest/gold/pathpulse_interconnect-vvp-stdout.gold
+new file mode 100644
+index 000000000..f0e066ffc
+--- /dev/null
++++ b/ivtest/gold/pathpulse_interconnect-vvp-stdout.gold
+@@ -0,0 +1,7 @@
++10.0 y=0
++0.5
++31.2 y=x
++31.7 y=0
++0.8
++41.7 y=1
++42.5 y=0
+diff --git a/ivtest/gold/pathpulse_limits-vlog95-vvp-stdout.gold b/ivtest/gold/pathpulse_limits-vlog95-vvp-stdout.gold
+new file mode 100644
+index 000000000..e60dc9798
+--- /dev/null
++++ b/ivtest/gold/pathpulse_limits-vlog95-vvp-stdout.gold
+@@ -0,0 +1,357 @@
++6 900 0
++8 900 0
++0 1000 0
++1 1000 0
++2 1000 0
++3 1000 0
++4 1000 0
++5 1000 0
++10 1000 0
++7 1700 0
++9 1700 0
++7 20900 x
++3 21000 1
++4 21000 x
++10 21000 x
++3 21200 0
++4 21200 0
++10 21200 0
++7 21900 0
++7 41100 1
++9 41100 1
++0 41200 1
++1 41200 1
++2 41200 1
++3 41200 1
++4 41200 1
++5 41200 1
++10 41200 1
++6 41900 1
++8 41900 1
++6 61100 0
++3 61200 0
++4 61200 x
++10 61200 x
++3 61400 1
++4 61400 1
++10 61400 1
++6 62100 1
++6 81300 0
++8 81300 0
++0 81400 0
++1 81400 0
++2 81400 0
++3 81400 0
++4 81400 0
++5 81400 0
++10 81400 0
++7 82100 0
++9 82100 0
++7 101300 x
++1 101400 x
++3 101400 1
++4 101400 x
++10 101400 x
++1 101700 0
++3 101700 0
++4 101700 0
++10 101700 0
++7 102400 0
++7 121600 1
++9 121600 1
++0 121700 1
++1 121700 1
++2 121700 1
++3 121700 1
++4 121700 1
++5 121700 1
++10 121700 1
++6 122400 1
++8 122400 1
++6 141600 0
++1 141700 x
++3 141700 0
++4 141700 x
++10 141700 x
++1 142000 1
++3 142000 1
++4 142000 1
++10 142000 1
++6 142700 1
++6 161900 0
++8 161900 0
++0 162000 0
++1 162000 0
++2 162000 0
++3 162000 0
++4 162000 0
++5 162000 0
++10 162000 0
++7 162700 0
++9 162700 0
++7 181900 1
++1 182000 x
++2 182000 1
++3 182000 1
++4 182000 x
++10 182000 x
++1 182500 0
++2 182500 0
++3 182500 0
++4 182500 0
++10 182500 0
++7 183200 0
++7 202400 1
++9 202400 1
++0 202500 1
++1 202500 1
++2 202500 1
++3 202500 1
++4 202500 1
++5 202500 1
++10 202500 1
++6 203200 1
++8 203200 1
++6 222400 0
++1 222500 x
++2 222500 0
++3 222500 0
++4 222500 x
++10 222500 x
++1 223000 1
++2 223000 1
++3 223000 1
++4 223000 1
++10 223000 1
++6 223700 1
++6 242900 0
++8 242900 0
++0 243000 0
++1 243000 0
++2 243000 0
++3 243000 0
++4 243000 0
++5 243000 0
++10 243000 0
++7 243700 0
++9 243700 0
++7 262900 1
++1 263000 1
++2 263000 1
++3 263000 1
++4 263000 1
++10 263000 x
++1 263700 0
++2 263700 0
++3 263700 0
++4 263700 0
++10 263700 0
++7 264400 0
++7 283600 1
++9 283600 1
++0 283700 1
++1 283700 1
++2 283700 1
++3 283700 1
++4 283700 1
++5 283700 1
++10 283700 1
++6 284400 1
++8 284400 1
++6 303600 0
++1 303700 0
++2 303700 0
++3 303700 0
++4 303700 0
++10 303700 x
++1 304400 1
++2 304400 1
++3 304400 1
++4 304400 1
++10 304400 1
++6 305100 1
++6 324300 0
++8 324300 0
++0 324400 0
++1 324400 0
++2 324400 0
++3 324400 0
++4 324400 0
++5 324400 0
++10 324400 0
++7 325100 0
++9 325100 0
++7 344300 1
++9 344300 1
++1 344400 1
++2 344400 1
++3 344400 1
++4 344400 1
++10 344400 x
++1 345300 0
++2 345300 0
++3 345300 0
++4 345300 0
++10 345300 0
++7 346000 0
++9 346000 0
++7 365200 1
++9 365200 1
++0 365300 1
++1 365300 1
++2 365300 1
++3 365300 1
++4 365300 1
++5 365300 1
++10 365300 1
++6 366000 1
++8 366000 1
++6 385200 0
++8 385200 0
++1 385300 0
++2 385300 0
++3 385300 0
++4 385300 0
++10 385300 x
++1 386200 1
++2 386200 1
++3 386200 1
++4 386200 1
++10 386200 1
++6 386900 1
++8 386900 1
++6 406100 0
++8 406100 0
++0 406200 0
++1 406200 0
++2 406200 0
++3 406200 0
++4 406200 0
++5 406200 0
++10 406200 0
++7 406900 0
++9 406900 0
++7 426100 1
++9 426100 1
++0 426200 1
++1 426200 1
++2 426200 1
++3 426200 1
++4 426200 1
++5 426200 1
++10 426200 1
++0 427200 0
++1 427200 0
++2 427200 0
++3 427200 0
++4 427200 0
++5 427200 0
++10 427200 0
++7 427900 0
++9 427900 0
++7 447100 1
++9 447100 1
++0 447200 1
++1 447200 1
++2 447200 1
++3 447200 1
++4 447200 1
++5 447200 1
++10 447200 1
++6 447900 1
++8 447900 1
++6 467100 0
++8 467100 0
++0 467200 0
++1 467200 0
++2 467200 0
++3 467200 0
++4 467200 0
++5 467200 0
++10 467200 0
++0 468200 1
++1 468200 1
++2 468200 1
++3 468200 1
++4 468200 1
++5 468200 1
++10 468200 1
++6 468900 1
++8 468900 1
++6 488100 0
++8 488100 0
++0 488200 0
++1 488200 0
++2 488200 0
++3 488200 0
++4 488200 0
++5 488200 0
++10 488200 0
++7 488900 0
++9 488900 0
++7 508100 1
++9 508100 1
++0 508200 1
++1 508200 1
++2 508200 1
++3 508200 1
++4 508200 1
++5 508200 1
++10 508200 1
++6 508900 1
++8 508900 1
++6 509800 0
++8 509800 0
++0 509900 0
++1 509900 0
++2 509900 0
++3 509900 0
++4 509900 0
++5 509900 0
++10 509900 0
++7 510600 0
++9 510600 0
++7 529800 1
++9 529800 1
++0 529900 1
++1 529900 1
++2 529900 1
++3 529900 1
++4 529900 1
++5 529900 1
++10 529900 1
++6 530600 1
++8 530600 1
++6 549800 0
++8 549800 0
++0 549900 0
++1 549900 0
++2 549900 0
++3 549900 0
++4 549900 0
++5 549900 0
++10 549900 0
++7 550600 0
++9 550600 0
++7 551500 1
++9 551500 1
++0 551600 1
++1 551600 1
++2 551600 1
++3 551600 1
++4 551600 1
++5 551600 1
++10 551600 1
++6 552300 1
++8 552300 1
++6 571500 0
++8 571500 0
++0 571600 0
++1 571600 0
++2 571600 0
++3 571600 0
++4 571600 0
++5 571600 0
++10 571600 0
++7 572300 0
++9 572300 0
+diff --git a/ivtest/gold/pathpulse_limits-vvp-stdout.gold b/ivtest/gold/pathpulse_limits-vvp-stdout.gold
+new file mode 100644
+index 000000000..792eebc74
+--- /dev/null
++++ b/ivtest/gold/pathpulse_limits-vvp-stdout.gold
+@@ -0,0 +1,357 @@
++6 900 0
++8 900 0
++0 1000 0
++1 1000 0
++10 1000 0
++2 1000 0
++3 1000 0
++4 1000 0
++5 1000 0
++7 1700 0
++9 1700 0
++7 20900 x
++3 21000 1
++4 21000 x
++10 21000 x
++3 21200 0
++4 21200 0
++10 21200 0
++7 21900 0
++7 41100 1
++9 41100 1
++0 41200 1
++1 41200 1
++2 41200 1
++3 41200 1
++4 41200 1
++5 41200 1
++10 41200 1
++6 41900 1
++8 41900 1
++6 61100 0
++3 61200 0
++4 61200 x
++10 61200 x
++3 61400 1
++4 61400 1
++10 61400 1
++6 62100 1
++6 81300 0
++8 81300 0
++0 81400 0
++1 81400 0
++2 81400 0
++3 81400 0
++4 81400 0
++5 81400 0
++10 81400 0
++7 82100 0
++9 82100 0
++7 101300 x
++1 101400 x
++3 101400 1
++4 101400 x
++10 101400 x
++1 101700 0
++3 101700 0
++4 101700 0
++10 101700 0
++7 102400 0
++7 121600 1
++9 121600 1
++0 121700 1
++1 121700 1
++2 121700 1
++3 121700 1
++4 121700 1
++5 121700 1
++10 121700 1
++6 122400 1
++8 122400 1
++6 141600 0
++1 141700 x
++3 141700 0
++4 141700 x
++10 141700 x
++1 142000 1
++3 142000 1
++4 142000 1
++10 142000 1
++6 142700 1
++6 161900 0
++8 161900 0
++0 162000 0
++1 162000 0
++2 162000 0
++3 162000 0
++4 162000 0
++5 162000 0
++10 162000 0
++7 162700 0
++9 162700 0
++7 181900 1
++1 182000 x
++2 182000 1
++3 182000 1
++4 182000 x
++10 182000 x
++1 182500 0
++2 182500 0
++3 182500 0
++4 182500 0
++10 182500 0
++7 183200 0
++7 202400 1
++9 202400 1
++0 202500 1
++1 202500 1
++2 202500 1
++3 202500 1
++4 202500 1
++5 202500 1
++10 202500 1
++6 203200 1
++8 203200 1
++6 222400 0
++1 222500 x
++2 222500 0
++3 222500 0
++4 222500 x
++10 222500 x
++1 223000 1
++2 223000 1
++3 223000 1
++4 223000 1
++10 223000 1
++6 223700 1
++6 242900 0
++8 242900 0
++0 243000 0
++1 243000 0
++2 243000 0
++3 243000 0
++4 243000 0
++5 243000 0
++10 243000 0
++7 243700 0
++9 243700 0
++7 262900 1
++1 263000 1
++2 263000 1
++3 263000 1
++4 263000 1
++10 263000 x
++1 263700 0
++2 263700 0
++3 263700 0
++4 263700 0
++10 263700 0
++7 264400 0
++7 283600 1
++9 283600 1
++0 283700 1
++1 283700 1
++2 283700 1
++3 283700 1
++4 283700 1
++5 283700 1
++10 283700 1
++6 284400 1
++8 284400 1
++6 303600 0
++1 303700 0
++2 303700 0
++3 303700 0
++4 303700 0
++10 303700 x
++1 304400 1
++2 304400 1
++3 304400 1
++4 304400 1
++10 304400 1
++6 305100 1
++6 324300 0
++8 324300 0
++0 324400 0
++1 324400 0
++2 324400 0
++3 324400 0
++4 324400 0
++5 324400 0
++10 324400 0
++7 325100 0
++9 325100 0
++7 344300 1
++9 344300 1
++1 344400 1
++2 344400 1
++3 344400 1
++4 344400 1
++10 344400 x
++1 345300 0
++2 345300 0
++3 345300 0
++4 345300 0
++10 345300 0
++7 346000 0
++9 346000 0
++7 365200 1
++9 365200 1
++0 365300 1
++1 365300 1
++2 365300 1
++3 365300 1
++4 365300 1
++5 365300 1
++10 365300 1
++6 366000 1
++8 366000 1
++6 385200 0
++8 385200 0
++1 385300 0
++2 385300 0
++3 385300 0
++4 385300 0
++10 385300 x
++1 386200 1
++2 386200 1
++3 386200 1
++4 386200 1
++10 386200 1
++6 386900 1
++8 386900 1
++6 406100 0
++8 406100 0
++0 406200 0
++1 406200 0
++2 406200 0
++3 406200 0
++4 406200 0
++5 406200 0
++10 406200 0
++7 406900 0
++9 406900 0
++7 426100 1
++9 426100 1
++0 426200 1
++1 426200 1
++2 426200 1
++3 426200 1
++4 426200 1
++5 426200 1
++10 426200 1
++0 427200 0
++1 427200 0
++2 427200 0
++3 427200 0
++4 427200 0
++5 427200 0
++10 427200 0
++7 427900 0
++9 427900 0
++7 447100 1
++9 447100 1
++0 447200 1
++1 447200 1
++2 447200 1
++3 447200 1
++4 447200 1
++5 447200 1
++10 447200 1
++6 447900 1
++8 447900 1
++6 467100 0
++8 467100 0
++0 467200 0
++1 467200 0
++2 467200 0
++3 467200 0
++4 467200 0
++5 467200 0
++10 467200 0
++0 468200 1
++1 468200 1
++2 468200 1
++3 468200 1
++4 468200 1
++5 468200 1
++10 468200 1
++6 468900 1
++8 468900 1
++6 488100 0
++8 488100 0
++0 488200 0
++1 488200 0
++2 488200 0
++3 488200 0
++4 488200 0
++5 488200 0
++10 488200 0
++7 488900 0
++9 488900 0
++7 508100 1
++9 508100 1
++0 508200 1
++1 508200 1
++2 508200 1
++3 508200 1
++4 508200 1
++5 508200 1
++10 508200 1
++6 508900 1
++8 508900 1
++6 509800 0
++8 509800 0
++0 509900 0
++1 509900 0
++2 509900 0
++3 509900 0
++4 509900 0
++5 509900 0
++10 509900 0
++7 510600 0
++9 510600 0
++7 529800 1
++9 529800 1
++0 529900 1
++1 529900 1
++2 529900 1
++3 529900 1
++4 529900 1
++5 529900 1
++10 529900 1
++6 530600 1
++8 530600 1
++6 549800 0
++8 549800 0
++0 549900 0
++1 549900 0
++2 549900 0
++3 549900 0
++4 549900 0
++5 549900 0
++10 549900 0
++7 550600 0
++9 550600 0
++7 551500 1
++9 551500 1
++0 551600 1
++1 551600 1
++2 551600 1
++3 551600 1
++4 551600 1
++5 551600 1
++10 551600 1
++6 552300 1
++8 552300 1
++6 571500 0
++8 571500 0
++0 571600 0
++1 571600 0
++2 571600 0
++3 571600 0
++4 571600 0
++5 571600 0
++10 571600 0
++7 572300 0
++9 572300 0
+diff --git a/ivtest/gold/pathpulse_percent-vlog95-vvp-stdout.gold b/ivtest/gold/pathpulse_percent-vlog95-vvp-stdout.gold
+new file mode 100644
+index 000000000..db626260f
+--- /dev/null
++++ b/ivtest/gold/pathpulse_percent-vlog95-vvp-stdout.gold
+@@ -0,0 +1,389 @@
++6 900 0
++8 900 0
++0 1000 0
++1 1000 0
++2 1000 0
++3 1000 0
++4 1000 0
++5 1000 0
++10 1000 0
++7 1700 0
++9 1700 0
++7 20900 x
++9 20900 x
++3 21000 1
++4 21000 x
++10 21000 x
++3 21200 0
++4 21200 0
++10 21200 0
++7 21900 0
++9 21900 0
++7 41100 1
++9 41100 1
++0 41200 1
++1 41200 1
++2 41200 1
++3 41200 1
++4 41200 1
++5 41200 1
++10 41200 1
++6 41900 1
++8 41900 1
++6 61100 0
++8 61100 x
++3 61200 0
++4 61200 x
++10 61200 x
++3 61400 1
++4 61400 1
++10 61400 1
++6 62100 1
++8 62100 1
++6 81300 0
++8 81300 0
++0 81400 0
++1 81400 0
++2 81400 0
++3 81400 0
++4 81400 0
++5 81400 0
++10 81400 0
++7 82100 0
++9 82100 0
++7 101300 x
++9 101300 x
++0 101400 x
++1 101400 x
++3 101400 1
++4 101400 x
++10 101400 x
++0 101700 0
++1 101700 0
++3 101700 0
++4 101700 0
++10 101700 0
++7 102400 0
++9 102400 0
++7 121600 1
++9 121600 1
++0 121700 1
++1 121700 1
++2 121700 1
++3 121700 1
++4 121700 1
++5 121700 1
++10 121700 1
++6 122400 1
++8 122400 1
++6 141600 0
++8 141600 x
++0 141700 x
++1 141700 x
++3 141700 0
++4 141700 x
++10 141700 x
++0 142000 1
++1 142000 1
++3 142000 1
++4 142000 1
++10 142000 1
++6 142700 1
++8 142700 1
++6 161900 0
++8 161900 0
++0 162000 0
++1 162000 0
++2 162000 0
++3 162000 0
++4 162000 0
++5 162000 0
++10 162000 0
++7 162700 0
++9 162700 0
++7 181900 1
++9 181900 1
++0 182000 x
++1 182000 x
++2 182000 1
++3 182000 1
++4 182000 x
++10 182000 x
++0 182500 0
++1 182500 0
++2 182500 0
++3 182500 0
++4 182500 0
++10 182500 0
++7 183200 0
++9 183200 0
++7 202400 1
++9 202400 1
++0 202500 1
++1 202500 1
++2 202500 1
++3 202500 1
++4 202500 1
++5 202500 1
++10 202500 1
++6 203200 1
++8 203200 1
++6 222400 0
++8 222400 0
++0 222500 x
++1 222500 x
++2 222500 0
++3 222500 0
++4 222500 x
++10 222500 x
++0 223000 1
++1 223000 1
++2 223000 1
++3 223000 1
++4 223000 1
++10 223000 1
++6 223700 1
++8 223700 1
++6 242900 0
++8 242900 0
++0 243000 0
++1 243000 0
++2 243000 0
++3 243000 0
++4 243000 0
++5 243000 0
++10 243000 0
++7 243700 0
++9 243700 0
++7 262900 1
++9 262900 1
++0 263000 1
++1 263000 1
++2 263000 1
++3 263000 1
++4 263000 1
++10 263000 x
++0 263700 0
++1 263700 0
++2 263700 0
++3 263700 0
++4 263700 0
++10 263700 0
++7 264400 0
++9 264400 0
++7 283600 1
++9 283600 1
++0 283700 1
++1 283700 1
++2 283700 1
++3 283700 1
++4 283700 1
++5 283700 1
++10 283700 1
++6 284400 1
++8 284400 1
++6 303600 0
++8 303600 0
++0 303700 0
++1 303700 0
++2 303700 0
++3 303700 0
++4 303700 0
++10 303700 x
++0 304400 1
++1 304400 1
++2 304400 1
++3 304400 1
++4 304400 1
++10 304400 1
++6 305100 1
++8 305100 1
++6 324300 0
++8 324300 0
++0 324400 0
++1 324400 0
++2 324400 0
++3 324400 0
++4 324400 0
++5 324400 0
++10 324400 0
++7 325100 0
++9 325100 0
++7 344300 1
++9 344300 1
++0 344400 1
++1 344400 1
++2 344400 1
++3 344400 1
++4 344400 1
++10 344400 x
++0 345300 0
++1 345300 0
++2 345300 0
++3 345300 0
++4 345300 0
++10 345300 0
++7 346000 0
++9 346000 0
++7 365200 1
++9 365200 1
++0 365300 1
++1 365300 1
++2 365300 1
++3 365300 1
++4 365300 1
++5 365300 1
++10 365300 1
++6 366000 1
++8 366000 1
++6 385200 0
++8 385200 0
++0 385300 0
++1 385300 0
++2 385300 0
++3 385300 0
++4 385300 0
++10 385300 x
++0 386200 1
++1 386200 1
++2 386200 1
++3 386200 1
++4 386200 1
++10 386200 1
++6 386900 1
++8 386900 1
++6 406100 0
++8 406100 0
++0 406200 0
++1 406200 0
++2 406200 0
++3 406200 0
++4 406200 0
++5 406200 0
++10 406200 0
++7 406900 0
++9 406900 0
++7 426100 1
++9 426100 1
++0 426200 1
++1 426200 1
++2 426200 1
++3 426200 1
++4 426200 1
++5 426200 1
++10 426200 1
++0 427200 0
++1 427200 0
++2 427200 0
++3 427200 0
++4 427200 0
++5 427200 0
++10 427200 0
++7 427900 0
++9 427900 0
++7 447100 1
++9 447100 1
++0 447200 1
++1 447200 1
++2 447200 1
++3 447200 1
++4 447200 1
++5 447200 1
++10 447200 1
++6 447900 1
++8 447900 1
++6 467100 0
++8 467100 0
++0 467200 0
++1 467200 0
++2 467200 0
++3 467200 0
++4 467200 0
++5 467200 0
++10 467200 0
++0 468200 1
++1 468200 1
++2 468200 1
++3 468200 1
++4 468200 1
++5 468200 1
++10 468200 1
++6 468900 1
++8 468900 1
++6 488100 0
++8 488100 0
++0 488200 0
++1 488200 0
++2 488200 0
++3 488200 0
++4 488200 0
++5 488200 0
++10 488200 0
++7 488900 0
++9 488900 0
++7 508100 1
++9 508100 1
++0 508200 1
++1 508200 1
++2 508200 1
++3 508200 1
++4 508200 1
++5 508200 1
++10 508200 1
++6 508900 1
++8 508900 1
++6 509800 0
++8 509800 0
++0 509900 0
++1 509900 0
++2 509900 0
++3 509900 0
++4 509900 0
++5 509900 0
++10 509900 0
++7 510600 0
++9 510600 0
++7 529800 1
++9 529800 1
++0 529900 1
++1 529900 1
++2 529900 1
++3 529900 1
++4 529900 1
++5 529900 1
++10 529900 1
++6 530600 1
++8 530600 1
++6 549800 0
++8 549800 0
++0 549900 0
++1 549900 0
++2 549900 0
++3 549900 0
++4 549900 0
++5 549900 0
++10 549900 0
++7 550600 0
++9 550600 0
++7 551500 1
++9 551500 1
++0 551600 1
++1 551600 1
++2 551600 1
++3 551600 1
++4 551600 1
++5 551600 1
++10 551600 1
++6 552300 1
++8 552300 1
++6 571500 0
++8 571500 0
++0 571600 0
++1 571600 0
++2 571600 0
++3 571600 0
++4 571600 0
++5 571600 0
++10 571600 0
++7 572300 0
++9 572300 0
+diff --git a/ivtest/gold/pathpulse_percent-vvp-stdout.gold b/ivtest/gold/pathpulse_percent-vvp-stdout.gold
+new file mode 100644
+index 000000000..ba2ea0520
+--- /dev/null
++++ b/ivtest/gold/pathpulse_percent-vvp-stdout.gold
+@@ -0,0 +1,389 @@
++6 900 0
++8 900 0
++0 1000 0
++1 1000 0
++10 1000 0
++2 1000 0
++3 1000 0
++4 1000 0
++5 1000 0
++7 1700 0
++9 1700 0
++7 20900 x
++9 20900 x
++3 21000 1
++4 21000 x
++10 21000 x
++3 21200 0
++4 21200 0
++10 21200 0
++7 21900 0
++9 21900 0
++7 41100 1
++9 41100 1
++0 41200 1
++1 41200 1
++2 41200 1
++3 41200 1
++4 41200 1
++5 41200 1
++10 41200 1
++6 41900 1
++8 41900 1
++6 61100 0
++8 61100 x
++3 61200 0
++4 61200 x
++10 61200 x
++3 61400 1
++4 61400 1
++10 61400 1
++6 62100 1
++8 62100 1
++6 81300 0
++8 81300 0
++0 81400 0
++1 81400 0
++2 81400 0
++3 81400 0
++4 81400 0
++5 81400 0
++10 81400 0
++7 82100 0
++9 82100 0
++7 101300 x
++9 101300 x
++0 101400 x
++1 101400 x
++3 101400 1
++4 101400 x
++10 101400 x
++0 101700 0
++1 101700 0
++3 101700 0
++4 101700 0
++10 101700 0
++7 102400 0
++9 102400 0
++7 121600 1
++9 121600 1
++0 121700 1
++1 121700 1
++2 121700 1
++3 121700 1
++4 121700 1
++5 121700 1
++10 121700 1
++6 122400 1
++8 122400 1
++6 141600 0
++8 141600 x
++0 141700 x
++1 141700 x
++3 141700 0
++4 141700 x
++10 141700 x
++0 142000 1
++1 142000 1
++3 142000 1
++4 142000 1
++10 142000 1
++6 142700 1
++8 142700 1
++6 161900 0
++8 161900 0
++0 162000 0
++1 162000 0
++2 162000 0
++3 162000 0
++4 162000 0
++5 162000 0
++10 162000 0
++7 162700 0
++9 162700 0
++7 181900 1
++9 181900 1
++0 182000 x
++1 182000 x
++2 182000 1
++3 182000 1
++4 182000 x
++10 182000 x
++0 182500 0
++1 182500 0
++2 182500 0
++3 182500 0
++4 182500 0
++10 182500 0
++7 183200 0
++9 183200 0
++7 202400 1
++9 202400 1
++0 202500 1
++1 202500 1
++2 202500 1
++3 202500 1
++4 202500 1
++5 202500 1
++10 202500 1
++6 203200 1
++8 203200 1
++6 222400 0
++8 222400 0
++0 222500 x
++1 222500 x
++2 222500 0
++3 222500 0
++4 222500 x
++10 222500 x
++0 223000 1
++1 223000 1
++2 223000 1
++3 223000 1
++4 223000 1
++10 223000 1
++6 223700 1
++8 223700 1
++6 242900 0
++8 242900 0
++0 243000 0
++1 243000 0
++2 243000 0
++3 243000 0
++4 243000 0
++5 243000 0
++10 243000 0
++7 243700 0
++9 243700 0
++7 262900 1
++9 262900 1
++0 263000 1
++1 263000 1
++2 263000 1
++3 263000 1
++4 263000 1
++10 263000 x
++0 263700 0
++1 263700 0
++2 263700 0
++3 263700 0
++4 263700 0
++10 263700 0
++7 264400 0
++9 264400 0
++7 283600 1
++9 283600 1
++0 283700 1
++1 283700 1
++2 283700 1
++3 283700 1
++4 283700 1
++5 283700 1
++10 283700 1
++6 284400 1
++8 284400 1
++6 303600 0
++8 303600 0
++0 303700 0
++1 303700 0
++2 303700 0
++3 303700 0
++4 303700 0
++10 303700 x
++0 304400 1
++1 304400 1
++2 304400 1
++3 304400 1
++4 304400 1
++10 304400 1
++6 305100 1
++8 305100 1
++6 324300 0
++8 324300 0
++0 324400 0
++1 324400 0
++2 324400 0
++3 324400 0
++4 324400 0
++5 324400 0
++10 324400 0
++7 325100 0
++9 325100 0
++7 344300 1
++9 344300 1
++0 344400 1
++1 344400 1
++2 344400 1
++3 344400 1
++4 344400 1
++10 344400 x
++0 345300 0
++1 345300 0
++2 345300 0
++3 345300 0
++4 345300 0
++10 345300 0
++7 346000 0
++9 346000 0
++7 365200 1
++9 365200 1
++0 365300 1
++1 365300 1
++2 365300 1
++3 365300 1
++4 365300 1
++5 365300 1
++10 365300 1
++6 366000 1
++8 366000 1
++6 385200 0
++8 385200 0
++0 385300 0
++1 385300 0
++2 385300 0
++3 385300 0
++4 385300 0
++10 385300 x
++0 386200 1
++1 386200 1
++2 386200 1
++3 386200 1
++4 386200 1
++10 386200 1
++6 386900 1
++8 386900 1
++6 406100 0
++8 406100 0
++0 406200 0
++1 406200 0
++2 406200 0
++3 406200 0
++4 406200 0
++5 406200 0
++10 406200 0
++7 406900 0
++9 406900 0
++7 426100 1
++9 426100 1
++0 426200 1
++1 426200 1
++2 426200 1
++3 426200 1
++4 426200 1
++5 426200 1
++10 426200 1
++0 427200 0
++1 427200 0
++2 427200 0
++3 427200 0
++4 427200 0
++5 427200 0
++10 427200 0
++7 427900 0
++9 427900 0
++7 447100 1
++9 447100 1
++0 447200 1
++1 447200 1
++2 447200 1
++3 447200 1
++4 447200 1
++5 447200 1
++10 447200 1
++6 447900 1
++8 447900 1
++6 467100 0
++8 467100 0
++0 467200 0
++1 467200 0
++2 467200 0
++3 467200 0
++4 467200 0
++5 467200 0
++10 467200 0
++0 468200 1
++1 468200 1
++2 468200 1
++3 468200 1
++4 468200 1
++5 468200 1
++10 468200 1
++6 468900 1
++8 468900 1
++6 488100 0
++8 488100 0
++0 488200 0
++1 488200 0
++2 488200 0
++3 488200 0
++4 488200 0
++5 488200 0
++10 488200 0
++7 488900 0
++9 488900 0
++7 508100 1
++9 508100 1
++0 508200 1
++1 508200 1
++2 508200 1
++3 508200 1
++4 508200 1
++5 508200 1
++10 508200 1
++6 508900 1
++8 508900 1
++6 509800 0
++8 509800 0
++0 509900 0
++1 509900 0
++2 509900 0
++3 509900 0
++4 509900 0
++5 509900 0
++10 509900 0
++7 510600 0
++9 510600 0
++7 529800 1
++9 529800 1
++0 529900 1
++1 529900 1
++2 529900 1
++3 529900 1
++4 529900 1
++5 529900 1
++10 529900 1
++6 530600 1
++8 530600 1
++6 549800 0
++8 549800 0
++0 549900 0
++1 549900 0
++2 549900 0
++3 549900 0
++4 549900 0
++5 549900 0
++10 549900 0
++7 550600 0
++9 550600 0
++7 551500 1
++9 551500 1
++0 551600 1
++1 551600 1
++2 551600 1
++3 551600 1
++4 551600 1
++5 551600 1
++10 551600 1
++6 552300 1
++8 552300 1
++6 571500 0
++8 571500 0
++0 571600 0
++1 571600 0
++2 571600 0
++3 571600 0
++4 571600 0
++5 571600 0
++10 571600 0
++7 572300 0
++9 572300 0
+diff --git a/ivtest/gold/pathpulse_sdf-vvp-stdout.gold b/ivtest/gold/pathpulse_sdf-vvp-stdout.gold
+new file mode 100644
+index 000000000..13d22aa5f
+--- /dev/null
++++ b/ivtest/gold/pathpulse_sdf-vvp-stdout.gold
+@@ -0,0 +1,11 @@
++SDF ERROR: ivltests/pathpulse_sdf.sdf:4: Unable to match ModPath A -> Q of PATHPULSE in t.u3
++10.00 u1=00 u2=00 u3=00
++12.00 u1=01 u2=xx u3=01
++12.50 u1=00 u2=00 u3=00
++13.00 u1=x0 u2=00 u3=00
++13.50 u1=00 u2=00 u3=00
++0.9:
++22.50 u1=01 u2=11 u3=01
++23.40 u1=00 u2=00 u3=00
++23.50 u1=10 u2=00 u3=00
++24.40 u1=00 u2=00 u3=00
+diff --git a/ivtest/ivltests/pathpulse_interconnect.sdf b/ivtest/ivltests/pathpulse_interconnect.sdf
+new file mode 100644
+index 000000000..9dc55afa0
+--- /dev/null
++++ b/ivtest/ivltests/pathpulse_interconnect.sdf
+@@ -0,0 +1,4 @@
++(DELAYFILE (SDFVERSION "3.0") (TIMESCALE 1ns)
++ (CELL (CELLTYPE "t") (INSTANCE)
++  (DELAY (ABSOLUTE (INTERCONNECT u1.Y u2.A (1.0) (1.0)))))
++)
+diff --git a/ivtest/ivltests/pathpulse_interconnect.v b/ivtest/ivltests/pathpulse_interconnect.v
+new file mode 100644
+index 000000000..7841f21fd
+--- /dev/null
++++ b/ivtest/ivltests/pathpulse_interconnect.v
+@@ -0,0 +1,19 @@
++// The +pulse_int_r and +pulse_int_e limits of SDF INTERCONNECT delays.
++`timescale 1ns/1ps
++module c(output Y, input A);
++  buf (Y, A);
++endmodule
++module t;
++  reg a = 0;
++  wire m, y;
++  c u1(m, a);
++  c u2(y, m);
++  initial begin
++    $sdf_annotate("ivltests/pathpulse_interconnect.sdf");
++    #10 $monitor("%0.1f y=%b", $realtime, y);
++    #10 a = 1; #0.2 a = 0;
++    #10 $display("0.5"); a = 1; #0.5 a = 0;
++    #10 $display("0.8"); a = 1; #0.8 a = 0;
++    #5 $finish(0);
++  end
++endmodule
+diff --git a/ivtest/ivltests/pathpulse_limits.v b/ivtest/ivltests/pathpulse_limits.v
+new file mode 100644
+index 000000000..ee1182c0f
+--- /dev/null
++++ b/ivtest/ivltests/pathpulse_limits.v
+@@ -0,0 +1,46 @@
++// Pulse limits of module paths: the default, PATHPULSE$ specparams in all
++// their forms, limits above the delay, and unequal rise and fall delays. The
++// expected output was checked against an independent model. The devices are
++//  0 default        1 (reject,error)  2 one limit       3 zero
++//  4 for one path   5 above the delay 6,7 slow rise/fall with limits
++//  8,9 slow rise/fall by default     10 all short pulses are x
++`timescale 1ns/1ps
++module d0(output Y, input A); buf(Y,A); specify  (A=>Y)=(1.0,1.0); endspecify endmodule
++module d1(output Y, input A); buf(Y,A); specify specparam PATHPULSE$ = (0.3,0.7); (A=>Y)=(1.0,1.0); endspecify endmodule
++module d2(output Y, input A); buf(Y,A); specify specparam PATHPULSE$ = 0.5; (A=>Y)=(1.0,1.0); endspecify endmodule
++module d3(output Y, input A); buf(Y,A); specify specparam PATHPULSE$ = 0; (A=>Y)=(1.0,1.0); endspecify endmodule
++module d4(output Y, input A); buf(Y,A); specify specparam PATHPULSE$ = (0.9,0.9), PATHPULSE$A$Y=(0.2,0.6); (A=>Y)=(1.0,1.0); endspecify endmodule
++module d5(output Y, input A); buf(Y,A); specify specparam PATHPULSE$ = (5,6); (A=>Y)=(1.0,1.0); endspecify endmodule
++module d6(output Y, input A); buf(Y,A); specify specparam PATHPULSE$ = (0.3,0.7); (A=>Y)=(1.7,0.9); endspecify endmodule
++module d7(output Y, input A); buf(Y,A); specify specparam PATHPULSE$ = (0.3,1.2); (A=>Y)=(0.9,1.7); endspecify endmodule
++module d8(output Y, input A); buf(Y,A); specify  (A=>Y)=(1.7,0.9); endspecify endmodule
++module d9(output Y, input A); buf(Y,A); specify  (A=>Y)=(0.9,1.7); endspecify endmodule
++module d10(output Y, input A); buf(Y,A); specify specparam PATHPULSE$ = (0,1.0); (A=>Y)=(1.0,1.0); endspecify endmodule
++module t; integer i;
++reg a0=0; wire y0; d0 u0(y0,a0); always @(y0) $display("0 %0t %b",$realtime,y0);
++reg a1=0; wire y1; d1 u1(y1,a1); always @(y1) $display("1 %0t %b",$realtime,y1);
++reg a2=0; wire y2; d2 u2(y2,a2); always @(y2) $display("2 %0t %b",$realtime,y2);
++reg a3=0; wire y3; d3 u3(y3,a3); always @(y3) $display("3 %0t %b",$realtime,y3);
++reg a4=0; wire y4; d4 u4(y4,a4); always @(y4) $display("4 %0t %b",$realtime,y4);
++reg a5=0; wire y5; d5 u5(y5,a5); always @(y5) $display("5 %0t %b",$realtime,y5);
++reg a6=0; wire y6; d6 u6(y6,a6); always @(y6) $display("6 %0t %b",$realtime,y6);
++reg a7=0; wire y7; d7 u7(y7,a7); always @(y7) $display("7 %0t %b",$realtime,y7);
++reg a8=0; wire y8; d8 u8(y8,a8); always @(y8) $display("8 %0t %b",$realtime,y8);
++reg a9=0; wire y9; d9 u9(y9,a9); always @(y9) $display("9 %0t %b",$realtime,y9);
++reg a10=0; wire y10; d10 u10(y10,a10); always @(y10) $display("10 %0t %b",$realtime,y10);
++initial begin
++#20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #0.2 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++ #20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0; #0.2 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++#20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #0.3 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++ #20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0; #0.3 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++#20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #0.5 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++ #20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0; #0.5 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++#20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #0.7 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++ #20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0; #0.7 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++#20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #0.9 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++ #20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0; #0.9 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++#20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #1.0 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++ #20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0; #1.0 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++#20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #1.7 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++ #20 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0; #1.7 a0=1; a1=1; a2=1; a3=1; a4=1; a5=1; a6=1; a7=1; a8=1; a9=1; a10=1; #20 a0=0; a1=0; a2=0; a3=0; a4=0; a5=0; a6=0; a7=0; a8=0; a9=0; a10=0;
++#20 $finish(0); end endmodule
+diff --git a/ivtest/ivltests/pathpulse_sdf.sdf b/ivtest/ivltests/pathpulse_sdf.sdf
+new file mode 100644
+index 000000000..68738f84c
+--- /dev/null
++++ b/ivtest/ivltests/pathpulse_sdf.sdf
+@@ -0,0 +1,5 @@
++(DELAYFILE (SDFVERSION "3.0") (TIMESCALE 1ns)
++ (CELL (CELLTYPE "c") (INSTANCE u1) (DELAY (PATHPULSE A Y (0.3) (0.7)) (ABSOLUTE (IOPATH A Y (2.0) (2.0)))))
++ (CELL (CELLTYPE "c") (INSTANCE u2) (DELAY (PATHPULSEPERCENT (20) (60)) (ABSOLUTE (IOPATH A Y (1.0) (1.0)))))
++ (CELL (CELLTYPE "c") (INSTANCE u3) (DELAY (PATHPULSE A Q (0.3))))
++)
+diff --git a/ivtest/ivltests/pathpulse_sdf.v b/ivtest/ivltests/pathpulse_sdf.v
+new file mode 100644
+index 000000000..8357ddd53
+--- /dev/null
++++ b/ivtest/ivltests/pathpulse_sdf.v
+@@ -0,0 +1,6 @@
++// Pulse limits from SDF PATHPULSE and PATHPULSEPERCENT entries. They replace
++// the limits of the specparam. The last entry names a port that does not exist.
++`timescale 1ns/1ps
++module c(output Y, Z, input A, B); buf (Y,A); and (Z,A,B); specify specparam PATHPULSE$A$Z=(0.1,0.2); (A=>Y)=1; (A=>Z)=1; (B=>Z)=1; endspecify endmodule
++module t; reg A=0,B=1; wire Y1,Z1,Y2,Z2,Y3,Z3; c u1(Y1,Z1,A,B); c u2(Y2,Z2,A,B); c u3(Y3,Z3,A,B);
++ initial begin $sdf_annotate("ivltests/pathpulse_sdf.sdf"); #10 $monitor("%0.2f u1=%b%b u2=%b%b u3=%b%b",$realtime,Y1,Z1,Y2,Z2,Y3,Z3); #1 A=1; #0.5 A=0; #10 $display("0.9:"); A=1; #0.9 A=0; #5 $finish(0); end endmodule
+diff --git a/ivtest/regress-vvp.list b/ivtest/regress-vvp.list
+index c529b9256..b83f0c560 100644
+--- a/ivtest/regress-vvp.list
++++ b/ivtest/regress-vvp.list
+@@ -492,6 +492,10 @@ partsel_reversed_idx3		vvp_tests/partsel_reversed_idx3.json
+ partsel_reversed_idx4		vvp_tests/partsel_reversed_idx4.json
+ partsel_reversed_idx5		vvp_tests/partsel_reversed_idx5.json
+ partsel_reversed_idx6		vvp_tests/partsel_reversed_idx6.json
++pathpulse_interconnect		vvp_tests/pathpulse_interconnect.json
++pathpulse_limits		vvp_tests/pathpulse_limits.json
++pathpulse_percent		vvp_tests/pathpulse_percent.json
++pathpulse_sdf		vvp_tests/pathpulse_sdf.json
+ period_hdl			vvp_tests/period_hdl.json
+ period_hdl_conditional_fail	vvp_tests/period_hdl_conditional_fail.json
+ period_hdl_hierarchy_fail	vvp_tests/period_hdl_hierarchy_fail.json
+diff --git a/ivtest/vvp_tests/pathpulse_interconnect.json b/ivtest/vvp_tests/pathpulse_interconnect.json
+new file mode 100644
+index 000000000..c70adadd1
+--- /dev/null
++++ b/ivtest/vvp_tests/pathpulse_interconnect.json
+@@ -0,0 +1,7 @@
++{
++    "type": "normal",
++    "source": "pathpulse_interconnect.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-ginterconnect", "-s", "t"],
++    "vvp-args-extended": ["+pulse_int_r/30", "+pulse_int_e/70"],
++    "gold": "pathpulse_interconnect"
++}
+diff --git a/ivtest/vvp_tests/pathpulse_limits.json b/ivtest/vvp_tests/pathpulse_limits.json
+new file mode 100644
+index 000000000..8fabf6150
+--- /dev/null
++++ b/ivtest/vvp_tests/pathpulse_limits.json
+@@ -0,0 +1,9 @@
++{
++    "type": "normal",
++    "source": "pathpulse_limits.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "t"],
++    "gold": "pathpulse_limits",
++    "vlog95": {
++        "gold": "pathpulse_limits-vlog95"
++    }
++}
+diff --git a/ivtest/vvp_tests/pathpulse_percent.json b/ivtest/vvp_tests/pathpulse_percent.json
+new file mode 100644
+index 000000000..bf073ffcf
+--- /dev/null
++++ b/ivtest/vvp_tests/pathpulse_percent.json
+@@ -0,0 +1,10 @@
++{
++    "type": "normal",
++    "source": "pathpulse_limits.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "t"],
++    "vvp-args-extended": ["+pulse_r/30", "+pulse_e/70"],
++    "gold": "pathpulse_percent",
++    "vlog95": {
++        "gold": "pathpulse_percent-vlog95"
++    }
++}
+diff --git a/ivtest/vvp_tests/pathpulse_sdf.json b/ivtest/vvp_tests/pathpulse_sdf.json
+new file mode 100644
+index 000000000..7e47ffad9
+--- /dev/null
++++ b/ivtest/vvp_tests/pathpulse_sdf.json
+@@ -0,0 +1,6 @@
++{
++    "type": "normal",
++    "source": "pathpulse_sdf.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "t"],
++    "gold": "pathpulse_sdf"
++}
+diff --git a/netlist.h b/netlist.h
+index b5babd954..8dc00a3f7 100644
+--- a/netlist.h
++++ b/netlist.h
+@@ -624,6 +624,13 @@ class NetDelaySrc  : public NetObj {
+ 
+       uint64_t get_delay(unsigned pe) const;
+ 
++	// Limits from a PATHPULSE$ specparam.
++      void set_pulse_limits(uint64_t reject, uint64_t error)
++      { has_pulse_limits_ = true; pulse_reject_ = reject; pulse_error_ = error; }
++      bool has_pulse_limits() const { return has_pulse_limits_; }
++      uint64_t pulse_reject() const { return pulse_reject_; }
++      uint64_t pulse_error() const { return pulse_error_; }
++
+       void set_posedge();
+       void set_negedge();
+       bool is_posedge() const;
+@@ -650,6 +657,8 @@ class NetDelaySrc  : public NetObj {
+ 
+     private:
+       uint64_t transition_delays_[12];
++      bool has_pulse_limits_ = false;
++      uint64_t pulse_reject_ = 0, pulse_error_ = 0;
+       bool condit_flag_;
+       bool conditional_;
+       bool parallel_;
+diff --git a/parse.y b/parse.y
+index 46502d4cb..cc34332ee 100644
+--- a/parse.y
++++ b/parse.y
+@@ -7851,13 +7851,12 @@ specparam
+ 	delete[]$1;
+       }
+   | PATHPULSE_IDENTIFIER '=' expression
+-      { delete[]$1;
+-	delete $3;
++      { pform_set_pathpulse(@1, $1, $3, nullptr);
++	delete[]$1;
+       }
+   | PATHPULSE_IDENTIFIER '=' '(' expression ',' expression ')'
+-      { delete[]$1;
+-	delete $4;
+-	delete $6;
++      { pform_set_pathpulse(@1, $1, $4, $6);
++	delete[]$1;
+       }
+   ;
+ 
+diff --git a/pform.cc b/pform.cc
+index 89539d016..8fb37d59b 100644
+--- a/pform.cc
++++ b/pform.cc
+@@ -3227,6 +3227,21 @@ void pform_set_specparam(const struct vlltype&loc, perm_string name,
+       parm->data_type = data_type;
+ }
+ 
++void pform_set_pathpulse(const struct vlltype&loc, const char*name,
++			 PExpr*reject, PExpr*error)
++{
++      ivl_assert(loc, !pform_cur_module.empty());
++      auto res = pform_cur_module.front()->pathpulses.emplace(name,
++						std::make_pair(reject, error));
++      if (!res.second) {
++	    cerr << loc << ": error: " << name
++		 << " is already defined in this module." << endl;
++	    error_count += 1;
++	    delete reject;
++	    delete error;
++      }
++}
++
+ void pform_set_defparam(const pform_name_t&name, PExpr*expr)
+ {
+       assert(expr);
+diff --git a/pform.h b/pform.h
+index 7a654430b..8719bec2a 100644
+--- a/pform.h
++++ b/pform.h
+@@ -445,6 +445,10 @@ extern void pform_set_specparam(const struct vlltype&loc,
+ 				 perm_string name,
+ 				 vector_type_t*data_type,
+ 				 PExpr *expr, bool check_decl_order);
++/* The PATHPULSE$ specparams set pulse limits of module paths. The error
++   limit is nil if only one limit was given. */
++extern void pform_set_pathpulse(const struct vlltype&loc, const char*name,
++				PExpr*reject, PExpr*error);
+ extern void pform_set_defparam(const pform_name_t&name, PExpr*expr);
+ 
+ extern void pform_make_let(const struct vlltype&loc,
+diff --git a/t-dll-api.cc b/t-dll-api.cc
+index cf2f9262f..924b9ccea 100644
+--- a/t-dll-api.cc
++++ b/t-dll-api.cc
+@@ -1995,6 +1995,16 @@ extern "C" int ivl_path_is_condit(ivl_delaypath_t obj)
+       return obj->conditional ? 1 : 0;
+ }
+ 
++extern "C" int ivl_path_pulse_limits(ivl_delaypath_t obj,
++				     uint64_t*reject, uint64_t*error)
++{
++      assert(obj);
++      if (!obj->has_pulse_limits) return 0;
++      *reject = obj->pulse_reject;
++      *error = obj->pulse_error;
++      return 1;
++}
++
+ extern "C" int ivl_path_is_parallel(ivl_delaypath_t obj)
+ {
+       assert(obj);
+diff --git a/t-dll.cc b/t-dll.cc
+index 36e64622f..4069b5bed 100644
+--- a/t-dll.cc
++++ b/t-dll.cc
+@@ -3082,6 +3082,9 @@ bool dll_target::signal_paths(const NetNet*net)
+ 		  for (unsigned pe = 0 ;  pe < 12 ;  pe += 1) {
+ 			obj->path[ptr].delay[pe] = src->get_delay(pe);
+ 		  }
++		  obj->path[ptr].has_pulse_limits = src->has_pulse_limits();
++		  obj->path[ptr].pulse_reject = src->pulse_reject();
++		  obj->path[ptr].pulse_error = src->pulse_error();
+ 
+ 		  ptr += 1;
+ 	    }
+diff --git a/t-dll.h b/t-dll.h
+index b16cc554c..33d47c63c 100644
+--- a/t-dll.h
++++ b/t-dll.h
+@@ -225,6 +225,8 @@ struct ivl_delaypath_s {
+       bool posedge;
+       bool negedge;
+       uint64_t delay[12];
++      bool has_pulse_limits;
++      uint64_t pulse_reject, pulse_error;
+ };
+ 
+ struct ivl_event_s {
+diff --git a/tgt-vlog95/scope.c b/tgt-vlog95/scope.c
+index 99c298482..070917160 100644
+--- a/tgt-vlog95/scope.c
++++ b/tgt-vlog95/scope.c
+@@ -1017,6 +1017,44 @@ static void emit_path_delay(ivl_scope_t scope, ivl_delaypath_t dpath)
+       }
+ }
+ 
++/* Find the port that a path comes from. */
++static ivl_signal_t path_source_port(ivl_scope_t scope, ivl_delaypath_t dpath)
++{
++      int bit;
++      unsigned idx;
++      ivl_signal_t port = ivl_path_source_bit(dpath, &bit);
++      if (!port) port = ivl_path_scalar_source(dpath);
++      if (port) return port;
++      ivl_nexus_t nex = ivl_path_source(dpath);
++      for (idx = 0; idx < ivl_nexus_ptrs(nex); idx += 1) {
++	    ivl_signal_t sig = ivl_nexus_ptr_sig(ivl_nexus_ptr(nex, idx));
++	    if (sig && ivl_signal_port(sig) != IVL_SIP_NONE &&
++	        ivl_signal_scope(sig) == scope) return sig;
++      }
++      return 0;
++}
++
++/* Emit the pulse limits of a path as a PATHPULSE$ specparam for its ports.
++ * Several paths can have the same ports, but there is one specparam. */
++static void emit_pulse_limits(ivl_scope_t scope, ivl_signal_t sig, unsigned path_idx)
++{
++      unsigned idx;
++      uint64_t reject, error;
++      ivl_delaypath_t dpath = ivl_signal_path(sig, path_idx);
++      if (!ivl_path_pulse_limits(dpath, &reject, &error)) return;
++      ivl_signal_t port = path_source_port(scope, dpath);
++      if (!port) return;
++      for (idx = 0; idx < path_idx; idx += 1) {
++	    if (path_source_port(scope, ivl_signal_path(sig, idx)) == port) return;
++      }
++      fprintf(vlog_out, "%*cspecparam PATHPULSE$%s$%s = (", indent, ' ',
++              ivl_signal_basename(port), ivl_signal_basename(sig));
++      emit_scaled_delay(scope, reject);
++      fprintf(vlog_out, ", ");
++      emit_scaled_delay(scope, error);
++      fprintf(vlog_out, ");\n");
++}
++
+ static void emit_specify_paths(ivl_scope_t scope, ivl_signal_t sig)
+ {
+       unsigned idx, count = ivl_signal_npath(sig);
+@@ -1026,6 +1064,7 @@ static void emit_specify_paths(ivl_scope_t scope, ivl_signal_t sig)
+ 	    ivl_nexus_t source = ivl_path_source(dpath);
+ 	    unsigned posedge = ivl_path_source_posedge(dpath);
+ 	    unsigned negedge = ivl_path_source_negedge(dpath);
++	    emit_pulse_limits(scope, sig, idx);
+ 	    fprintf(vlog_out, "%*c", indent, ' ');
+ 	    if (cond) {
+ 		  const char*text = ivl_path_condition_text(dpath);
+diff --git a/tgt-vvp/modpath.c b/tgt-vvp/modpath.c
+index 9f677907f..10bf3c267 100644
+--- a/tgt-vvp/modpath.c
++++ b/tgt-vvp/modpath.c
+@@ -146,6 +146,11 @@ static void draw_modpath_record(const char*label, const char*driver,
+ 		    ivl_path_delay(path, IVL_PE_xz),
+ 		    ivl_path_delay(path, IVL_PE_zx));
+ 
++	      /* The pulse limits follow the 12 delays, if there are any. */
++	    uint64_t pulse_reject, pulse_error;
++	    if (ivl_path_pulse_limits(path, &pulse_reject, &pulse_error))
++		  fprintf(vvp_out, ", %"PRIu64",%"PRIu64, pulse_reject, pulse_error);
++
+ 	    if (con_drivers[idx]) {
+ 		  fprintf(vvp_out, " ? %s", con_drivers[idx]);
+ 	    }
+diff --git a/vpi/sdf_parse.y b/vpi/sdf_parse.y
+index fe96f5b5c..9629d2145 100644
+--- a/vpi/sdf_parse.y
++++ b/vpi/sdf_parse.y
+@@ -220,7 +220,6 @@ static void warn_timing_check_logical_not(const char* kind, int line)
+ %type <string_val> cell_instance
+ %type <string_val> hierarchical_identifier
+ %destructor { free($$); } celltype cell_instance hierarchical_identifier IDENTIFIER QSTRING
+-%type <string_val> port port_instance
+ 
+ %type <interconnect_port> port_interconnect
+ 
+@@ -474,8 +473,20 @@ deltype_list
+   ;
+ 
+ deltype
+-  : '(' K_PATHPULSE input_output_path_opt rvalue rvalue_opt ')'
+-  | '(' K_PATHPULSEPERCENT input_output_path_opt rvalue rvalue_opt ')'
++  : '(' K_PATHPULSE rvalue rvalue_opt ')'
++      { sdf_path_pulse(NULL, NULL, false, &$3, &$4, @2.first_line); }
++  | '(' K_PATHPULSE path_port path_port rvalue rvalue_opt ')'
++      { sdf_path_pulse(&$3, &$4, false, &$5, &$6, @2.first_line);
++	free($3.name);
++	free($4.name);
++      }
++  | '(' K_PATHPULSEPERCENT rvalue rvalue_opt ')'
++      { sdf_path_pulse(NULL, NULL, true, &$3, &$4, @2.first_line); }
++  | '(' K_PATHPULSEPERCENT path_port path_port rvalue rvalue_opt ')'
++      { sdf_path_pulse(&$3, &$4, true, &$5, &$6, @2.first_line);
++	free($3.name);
++	free($4.name);
++      }
+   | '(' K_ABSOLUTE { sdf_increment = false; } del_def_list ')'
+   | '(' K_INCREMENT { sdf_increment = true; } del_def_list ')'
+   | '(' error ')'
+@@ -700,15 +711,6 @@ scalar_constant
+   | K_LOGICAL_ZERO { $$ = 0; }
+   ;
+ 
+-input_output_path_opt
+-  : input_output_path
+-  |
+-  ;
+-
+-input_output_path
+-  : port_instance port_instance
+-  ;
+-
+ path_port
+   : hierarchical_identifier
+       { $$ = (struct sdf_path_port){unescape_identifier($1), false, 0, vpiNoEdge}; }
+@@ -727,16 +729,6 @@ port_spec
+       { $$ = $5; $$.edge = $3; }
+   ;
+ 
+-port_instance
+-  : port { $$ = $1; }
+-  ;
+-
+-port
+-  : hierarchical_identifier
+-      { $$ = unescape_identifier($1); }
+-    /* | hierarchical_identifier '[' INTEGER ']' */
+-  ;
+-
+ port_interconnect
+   : hierarchical_identifier
+       { struct interconnect_port_s tmp = {$1, false, 0};
+diff --git a/vpi/sdf_priv.h b/vpi/sdf_priv.h
+index d521e470f..471437a6a 100644
+--- a/vpi/sdf_priv.h
++++ b/vpi/sdf_priv.h
+@@ -103,6 +103,12 @@ extern void sdf_cond_iopath_delays(const char*key, bool ifnone, struct sdf_path_
+                                    const struct sdf_delval_list_s*values, int line);
+ 
+ 
++/* Set the pulse limits of the paths from src to dst, or of all the paths of
++   the cell if there are no ports. The limits are times or percentages. */
++extern void sdf_path_pulse(const struct sdf_path_port*src, const struct sdf_path_port*dst,
++                           bool percent, const struct sdf_delay_s*reject,
++                           const struct sdf_delay_s*error, int line);
++
+ extern void sdf_interconnect_delays(struct interconnect_port_s port1,
+                                     struct interconnect_port_s port2,
+                                     const struct sdf_delval_list_s*delval_list,
+diff --git a/vpi/sys_sdf.c b/vpi/sys_sdf.c
+index 766015d92..739c4184b 100644
+--- a/vpi/sys_sdf.c
++++ b/vpi/sys_sdf.c
+@@ -711,6 +711,80 @@ void sdf_cond_iopath_delays(const char*key, bool ifnone, struct sdf_path_port sr
+             sdf_cond_iopath_delays_cell(key, ifnone, src, dst, delval_list, sdf_lineno);
+ }
+ 
++static void sdf_path_pulse_cell(const struct sdf_path_port*src, const struct sdf_path_port*dst,
++                                bool percent, double reject, double error,
++                                const int sdf_lineno)
++{
++      if (sdf_cur_cell == 0) return;
++
++      const char*what = percent ? "PATHPULSEPERCENT" : "PATHPULSE";
++      s_vpi_time limits[2] = {{0}};
++      if (percent) {
++            limits[0].type = limits[1].type = vpiScaledRealTime;
++            limits[0].real = reject;
++            limits[1].real = error;
++      } else {
++            double scale = sdf_delay_scale(sdf_cur_cell);
++            if (!sdf_effective_delay_ticks(reject * scale, sdf_cur_cell, &limits[0]) ||
++                !sdf_effective_delay_ticks(error * scale, sdf_cur_cell, &limits[1])) {
++                  vpi_printf("SDF WARNING: %s:%d: %s in %s is outside the simulation "
++                             "time range; limits unchanged.\n", sdf_fname, sdf_lineno,
++                             what, vpi_get_str(vpiFullName, sdf_cur_cell));
++                  return;
++            }
++      }
++
++      int match_count = 0;
++      vpiHandle iter = vpi_iterate(vpiModPath, sdf_cur_cell);
++      vpiHandle path;
++      if (iter) while ( (path = vpi_scan(iter)) ) {
++            if (src) {
++                  vpiHandle path_in = vpi_handle(vpiExpr, vpi_handle(vpiModPathIn, path));
++                  vpiHandle path_out = vpi_handle(vpiExpr, vpi_handle(vpiModPathOut, path));
++                  if (!path_terminal_matches(*src, path_in) ||
++                      !path_terminal_matches(*dst, path_out)) continue;
++            }
++              /* With no delays and the pulsere_flag, VVP takes just the
++                 reject and error limits. The mtm_flag tells that these are
++                 percentages of the delays. */
++            s_vpi_delay delays = {0};
++            delays.da = limits;
++            delays.no_of_delays = 0;
++            delays.time_type = percent ? vpiScaledRealTime : vpiSimTime;
++            delays.mtm_flag = percent;
++            delays.pulsere_flag = 1;
++            vpi_put_delays(path, &delays);
++            match_count += 1;
++      }
++
++      if (match_count == 0 && src)
++            vpi_printf("SDF ERROR: %s:%d: Unable to match ModPath %s -> %s of %s in %s\n",
++                       sdf_fname, sdf_lineno, src->name, dst->name, what,
++                       vpi_get_str(vpiFullName, sdf_cur_cell));
++}
++
++void sdf_path_pulse(const struct sdf_path_port*src, const struct sdf_path_port*dst,
++                    bool percent, const struct sdf_delay_s*reject,
++                    const struct sdf_delay_s*error, const int sdf_lineno)
++{
++      if (!reject->defined) return;
++      double error_value = error->defined ? error->value : reject->value;
++      if (reject->value < 0 || error_value < 0 ||
++          (percent && (reject->value > 100 || error_value > 100))) {
++            vpi_printf("SDF ERROR: %s:%d: %s limits must be %s.\n", sdf_fname, sdf_lineno,
++                       percent ? "PATHPULSEPERCENT" : "PATHPULSE",
++                       percent ? "from 0 to 100" : "positive");
++            return;
++      }
++      if (error_value < reject->value) {
++            vpi_printf("SDF WARNING: %s:%d: The error limit is smaller than the reject "
++                       "limit; using the reject limit for both.\n", sdf_fname, sdf_lineno);
++            error_value = reject->value;
++      }
++      for (size_t idx = 0; select_record_target(idx); idx += 1)
++            sdf_path_pulse_cell(src, dst, percent, reject->value, error_value, sdf_lineno);
++}
++
+ static void check_command_line_args(void)
+ {
+       struct t_vpi_vlog_info vlog_info;
+diff --git a/vvp/compile.cc b/vvp/compile.cc
+index ab75f0bf6..feca894f5 100644
+--- a/vvp/compile.cc
++++ b/vvp/compile.cc
+@@ -2223,10 +2223,13 @@ static struct __vpiModPathSrc*make_modpath_src(struct __vpiModPath*path,
+       vvp_fun_modpath*dst = path->modpath;
+ 
+       vvp_time64_t use_delay[12];
+-      assert(vals.cnt == 12);
+-      for (unsigned idx = 0 ; idx < vals.cnt ;  idx += 1) {
++	/* The 12 delays may be followed by the reject and error limit. */
++      assert(vals.cnt == 12 || vals.cnt == 14);
++      for (unsigned idx = 0 ; idx < 12 ;  idx += 1) {
+ 	    use_delay[idx] = vals.nvec[idx];
+       }
++      vvp_pulse_limits_s pulse;
++      if (vals.cnt == 14) pulse.set_times(vals.nvec[12], vals.nvec[13]);
+ 
+       numbv_clear(&vals);
+ 
+@@ -2265,6 +2268,10 @@ static struct __vpiModPathSrc*make_modpath_src(struct __vpiModPath*path,
+ 	    obj = new vvp_fun_modpath_edge(use_delay, posedge, negedge);
+       }
+ 
++      obj->set_pulse_limits(pulse);
++      dst->check_pulse_limits(pulse);
++      dst->check_pulse_limits(vvp_pulse_limits_s::global(false));
++
+       vvp_net_t*net = new vvp_net_t;
+       struct __vpiModPathSrc* srcobj = vpip_make_modpath_src(path, net) ;
+       vpip_attach_to_current_scope(srcobj);
+diff --git a/vvp/delay.cc b/vvp/delay.cc
+index 843346d1b..a18a85047 100644
+--- a/vvp/delay.cc
++++ b/vvp/delay.cc
+@@ -662,7 +662,7 @@ struct modpath_scalar_event : public vvp_gen_event_s {
+       void detach();
+ 
+       vvp_fun_modpath*owner;
+-      const vvp_bit4_t target;
++      vvp_bit4_t target;
+       const vvp_time64_t due;
+       // Links for the owner's pending list (0) and the registry (1).
+       modpath_scalar_event*link_prev[2] = {};
+@@ -746,7 +746,8 @@ void modpath_scalar_event::run_run()
+ }
+ 
+ void vvp_fun_modpath::scalar_request_(vvp_bit4_t value, vvp_time64_t delay,
+-                                    vvp_time64_t reject_limit)
++                                    vvp_time64_t reject_limit,
++                                    vvp_time64_t error_limit)
+ {
+       const vvp_time64_t due = schedule_simtime() + delay;
+       cur_vec4_.set_bit(0, value);
+@@ -756,7 +757,13 @@ void vvp_fun_modpath::scalar_request_(vvp_bit4_t value, vvp_time64_t delay,
+       // survives. Canceled payloads remain scheduler-owned until dispatched.
+       while (!scalar_->pending.empty()) {
+             modpath_scalar_event*p = scalar_->pending.back();
+-            if (due >= p->due && due - p->due >= reject_limit) break;
++            if (due >= p->due && due - p->due >= reject_limit) {
++                  // This edge ends a pulse that is too short to be valid,
++                  // but not short enough to reject. It is x from its start.
++                  if (due - p->due < error_limit && p->target != value)
++                        p->target = BIT4_X;
++                  break;
++            }
+             p->detach();
+       }
+ 
+@@ -800,6 +807,19 @@ vvp_fun_modpath::~vvp_fun_modpath()
+       }
+ }
+ 
++/*
++ * Paths to vectors have one event for the whole vector, and do not look at
++ * pulses of its bits.
++ */
++void vvp_fun_modpath::check_pulse_limits(const vvp_pulse_limits_s&limits) const
++{
++      static bool reported = false;
++      if (scalar_ || reported || limits.kind == vvp_pulse_limits_s::DEFAULT) return;
++      reported = true;
++      fprintf(stderr, "vvp: sorry: pulse limits are not supported for module "
++		      "paths to vector outputs; ignored.\n");
++}
++
+ void vvp_fun_modpath::add_modpath_src(vvp_fun_modpath_src*that, bool ifnone,
+                                       const __vpiModPathTerm*input)
+ {
+@@ -814,6 +834,91 @@ void vvp_fun_modpath::add_modpath_src(vvp_fun_modpath_src*that, bool ifnone,
+       }
+ }
+ 
++void vvp_pulse_limits_s::set_percent(double r, double e)
++{
++      if (!(r >= 0.0)) r = 0.0;
++      if (r > 100.0) r = 100.0;
++      if (!(e >= r)) e = r;
++      if (e > 100.0) e = 100.0;
++      kind = PERCENT;
++      reject = static_cast<vvp_time64_t>(r * 1000.0 + 0.5);
++      error = static_cast<vvp_time64_t>(e * 1000.0 + 0.5);
++}
++
++static vvp_time64_t part_of_delay(vvp_time64_t delay, vvp_time64_t percent1000)
++{
++      return static_cast<vvp_time64_t>((long double)delay * percent1000 / 100000.0L + 0.5L);
++}
++
++bool vvp_pulse_limits_s::apply(vvp_time64_t delay, vvp_time64_t&r, vvp_time64_t&e) const
++{
++      switch (kind) {
++	  case TIMES:
++	    r = std::min(reject, delay);
++	    e = std::min(error, delay);
++	    return true;
++	  case PERCENT:
++	    r = part_of_delay(delay, reject);
++	    e = part_of_delay(delay, error);
++	    return true;
++	  default:
++	    r = delay;
++	    e = delay;
++	    return false;
++      }
++}
++
++/*
++ * Read a percentage from a plusarg such as +pulse_r/30.
++ */
++static bool pulse_plusarg(const char*name, double&value)
++{
++      s_vpi_vlog_info info;
++      if (!vpi_get_vlog_info(&info)) return false;
++      const size_t len = strlen(name);
++      bool found = false;
++      for (int idx = 0 ;  idx < info.argc ;  idx += 1) {
++	    const char*arg = info.argv[idx];
++	    if (strncmp(arg, name, len) != 0 || arg[len] != '/') continue;
++	    char*end;
++	    double tmp = strtod(arg+len+1, &end);
++	    if (end == arg+len+1 || *end || !(tmp >= 0.0 && tmp <= 100.0)) {
++		  fprintf(stderr, "vvp: warning: %s needs a percentage from 0 "
++			  "to 100; ignored.\n", arg);
++		  continue;
++	    }
++	    value = tmp;
++	    found = true;
++      }
++      return found;
++}
++
++static vvp_pulse_limits_s make_global_pulse_limits(const char*r_name, const char*e_name)
++{
++      vvp_pulse_limits_s res;
++      double reject = 100.0, error = 100.0;
++      const bool have_reject = pulse_plusarg(r_name, reject);
++      const bool have_error = pulse_plusarg(e_name, error);
++      if (have_reject || have_error) {
++	      // Each limit is 100% if it is not given.
++	    if (error < reject)
++		  fprintf(stderr, "vvp: warning: %s/%g is smaller than the "
++			  "reject limit; using %g for both.\n",
++			  e_name, error, reject);
++	    res.set_percent(reject, error);
++      }
++      return res;
++}
++
++const vvp_pulse_limits_s& vvp_pulse_limits_s::global(bool interconnect)
++{
++      static const vvp_pulse_limits_s path
++	    = make_global_pulse_limits("+pulse_r", "+pulse_e");
++      static const vvp_pulse_limits_s wire
++	    = make_global_pulse_limits("+pulse_int_r", "+pulse_int_e");
++      return interconnect ? wire : path;
++}
++
+ static delay_edge_t delay_edge_index(vvp_bit4_t a, vvp_bit4_t b)
+ {
+       typedef delay_edge_t bit4_table4[4];
+@@ -907,7 +1012,7 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+ 	   uncovered. In that case, just pass the data without delay */
+       if (candidate_list.empty()) {
+ 	    if (scalar_) {
+-		  scalar_request_(bit.value(0), 0, 0);
++		  scalar_request_(bit.value(0), 0, 0, 0);
+ 		  return;
+ 	    }
+ 	    cur_vec4_ = bit;
+@@ -922,13 +1027,17 @@ void vvp_fun_modpath::recv_vec4(vvp_net_ptr_t port, const vvp_vector4_t&bit,
+ 	    const vvp_time64_t now = schedule_simtime();
+ 	    vvp_time64_t use_delay = ~vvp_time64_t(0);
+ 	    vvp_time64_t limit = ~vvp_time64_t(0);
++	    vvp_time64_t error = ~vvp_time64_t(0);
+ 	    for (const auto*src : candidate_list) {
+ 		  const vvp_time64_t delay = src->delay_[edge];
+ 		  const vvp_time64_t at = src->wake_time_ + delay;
+-		  limit = std::min(limit, delay);
++		  vvp_time64_t src_reject, src_error;
++		  src->pulse_limits(delay, src_reject, src_error);
++		  limit = std::min(limit, src_reject);
++		  error = std::min(error, src_error);
+ 		  use_delay = std::min(use_delay, at <= now ? 0 : at - now);
+ 	    }
+-	    scalar_request_(bit.value(0), use_delay, limit);
++	    scalar_request_(bit.value(0), use_delay, limit, std::max(limit, error));
+ 	    return;
+       }
+ 
+@@ -1172,6 +1281,19 @@ static void modpath_src_put_delays (vpiHandle ref, p_vpi_delay delays)
+       vvp_fun_modpath_src *fun = dynamic_cast<vvp_fun_modpath_src*>(src->net->fun);
+       assert( fun );
+ 
++	// The SDF annotator sets just the pulse limits this way.
++      if (delays->pulsere_flag && delays->no_of_delays == 0) {
++	    vvp_pulse_limits_s limits;
++	    if (delays->mtm_flag)
++		  limits.set_percent(delays->da[0].real, delays->da[1].real);
++	    else
++		  limits.set_times(vpip_timestruct_to_time(delays->da+0),
++				   vpip_timestruct_to_time(delays->da+1));
++	    fun->set_pulse_limits(limits);
++	    src->dest->modpath->check_pulse_limits(limits);
++	    return;
++      }
++
+       typedef unsigned char map_array_t[12];
+ 	// Only the first six entries are used for the less than twelve maps.
+       static const map_array_t map_1 = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+@@ -1579,10 +1701,20 @@ bool vvp_fun_intermodpath::receive_scalar(vvp_scalar_t drive,
+             const vvp_time64_t due = schedule_simtime() + delay;
+             cur_vec4_.set_bit(0, drive.value());
+ 
+-            // Reject pulses shorter than the trailing delay, preserving equality.
++            vvp_time64_t reject, error;
++            vvp_pulse_limits_s::global(true).apply(delay, reject, error);
++
++            // By default, reject pulses shorter than the trailing delay,
++            // preserving equality.
+             while (!scalar_->pending.empty()) {
+                   intermodpath_scalar_event*p = scalar_->pending.back();
+-                  if (due >= p->due && due - p->due >= delay) break;
++                  if (due >= p->due && due - p->due >= reject) {
++                        if (due - p->due < error &&
++                            p->target.value() != drive.value())
++                              p->target = vvp_scalar_t(BIT4_X, p->target.strength0(),
++                                                       p->target.strength1());
++                        break;
++                  }
+                   p->detach();
+             }
+             const vvp_scalar_t projected = scalar_->pending.empty()
+diff --git a/vvp/delay.h b/vvp/delay.h
+index b37860945..d6035dca9 100644
+--- a/vvp/delay.h
++++ b/vvp/delay.h
+@@ -163,6 +163,30 @@ class vvp_fun_delay  : public vvp_net_fun_t, private vvp_gen_event_s {
+ class vvp_fun_modpath;
+ class vvp_fun_modpath_src;
+ class modpath_delay_term;
++
++/*
++ * The pulse limits of a delay. A pulse shorter than the reject limit does
++ * not come out. One that is not, but is shorter than the error limit, comes
++ * out as x. The limits are times, or percentages of the delay, and are
++ * never larger than the delay. By default both are the delay itself.
++ */
++struct vvp_pulse_limits_s {
++      vvp_pulse_limits_s() : kind(DEFAULT), reject(0), error(0) { }
++
++      void set_times(vvp_time64_t r, vvp_time64_t e)
++      { kind = TIMES; reject = r; error = e < r ? r : e; }
++      void set_percent(double r, double e);
++
++	// The limits for a given delay. Return false if both are the delay.
++      bool apply(vvp_time64_t delay, vvp_time64_t&r, vvp_time64_t&e) const;
++
++	// The limits from +pulse_r/N and +pulse_e/N, or for INTERCONNECT
++	// delays from +pulse_int_r/N and +pulse_int_e/N.
++      static const vvp_pulse_limits_s& global(bool interconnect);
++
++      enum { DEFAULT, TIMES, PERCENT } kind;
++      vvp_time64_t reject, error; // Percentages are in 1/1000 percent.
++};
+ struct modpath_scalar_event;
+ struct modpath_scalar_state;
+ struct __vpiModPath;
+@@ -182,10 +206,13 @@ class vvp_fun_modpath  : public vvp_net_fun_t, private vvp_gen_event_s {
+ 
+       vpiHandle iterate_driver();
+ 
++	// Tell the user if these limits cannot be used here.
++      void check_pulse_limits(const vvp_pulse_limits_s&limits) const;
++
+     private:
+       virtual void run_run() override;
+       void scalar_request_(vvp_bit4_t value, vvp_time64_t delay,
+-                           vvp_time64_t reject_limit);
++                           vvp_time64_t reject_limit, vvp_time64_t error_limit);
+       friend struct modpath_scalar_event;
+       friend class modpath_delay_term;
+ 
+@@ -220,6 +247,13 @@ class vvp_fun_modpath_src  : public vvp_net_fun_t {
+       void get_delay12(vvp_time64_t out[12]) const;
+       void put_delay12(const vvp_time64_t in[12]);
+ 
++      void set_pulse_limits(const vvp_pulse_limits_s&limits) { pulse_ = limits; }
++      void pulse_limits(vvp_time64_t delay, vvp_time64_t&reject, vvp_time64_t&error) const
++      {
++	    if (!pulse_.apply(delay, reject, error))
++		  vvp_pulse_limits_s::global(false).apply(delay, reject, error);
++      }
++
+     private:
+ 	// Used by vvp_fun_modpath to keep a list of modpath_src objects.
+       vvp_fun_modpath_src*next_;
+@@ -231,6 +265,7 @@ class vvp_fun_modpath_src  : public vvp_net_fun_t {
+ 	// Keep the state that changes with every input event together,
+ 	// ahead of the delays.
+       vvp_time64_t delay_[12];
++      vvp_pulse_limits_s pulse_;
+ 
+     private:
+       vvp_fun_modpath_src(const vvp_fun_modpath_src&);
+diff --git a/vvp/vvp.man.in b/vvp/vvp.man.in
+index b8fc758b8..a36ea888c 100644
+--- a/vvp/vvp.man.in
++++ b/vvp/vvp.man.in
+@@ -153,6 +153,14 @@ to print information about the annotation.
+ .B -sdf-verbose
+ This is shorthand for \-sdf\-info \-sdf\-warn.
+ 
++.TP 8
++.B +pulse_r/\fIN\fR, \fB+pulse_e/\fIN\fR
++Set the reject and error limit of module paths to N percent of the path
++delay. Shorter pulses than the reject limit disappear, and shorter ones
++than the error limit come out as x. The default is 100 for both.
++\fB+pulse_int_r/\fIN\fR and \fB+pulse_int_e/\fIN\fR do the same for SDF
++INTERCONNECT delays.
++
+ .TP 8
+ .B +notimingchecks\fR[\fB=\fIpattern\fR]
+ Turn off all timing checks, or those in the instances whose hierarchical
+-- 
+2.43.0
+

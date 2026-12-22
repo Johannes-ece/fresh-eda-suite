@@ -1,0 +1,148 @@
+From 0cd78b94e50c94b3ce31a1ee4608ea7fca1b1707 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:34:52 +0000
+Subject: [PATCH 15/19] vvp: add the pin times to violations of shifted timing
+ checks
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
+With a negative limit, a check compares delayed copies of its signals. The
+interval and limit in its message are those of the copies, which match
+neither the SDF file nor a waveform. Add a line with the times at the pins
+and the limits as annotated:
+
+  Timing violation: $setuphold setup at 12005 (module units), interval=15 limit=104, ...
+      at the pins: clock at 12000, data at 11990, limits setup=99 hold=64
+
+Messages of checks that shift nothing do not change.
+---
+ ...hared_signed_writes-vlog95-vvp-stdout.gold |  1 +
+ ...ecrem_shared_signed_writes-vvp-stdout.gold |  1 +
+ ...ference_diagnostics-vlog95-vvp-stdout.gold |  6 ++++
+ ...rtup_reference_diagnostics-vvp-stdout.gold |  6 ++++
+ vvp/tchk.cc                                   | 34 +++++++++++++++++++
+ 5 files changed, 48 insertions(+)
+
+diff --git a/ivtest/gold/recrem_shared_signed_writes-vlog95-vvp-stdout.gold b/ivtest/gold/recrem_shared_signed_writes-vlog95-vvp-stdout.gold
+index 9f12815a6..1a95d6173 100644
+--- a/ivtest/gold/recrem_shared_signed_writes-vlog95-vvp-stdout.gold
++++ b/ivtest/gold/recrem_shared_signed_writes-vlog95-vvp-stdout.gold
+@@ -6,6 +6,7 @@ RRC_OBJECT tb.u setuphold clk/posedge d/posedge limit=261 ticks=261 limit=-40 ti
+ RRC_OBJECT tb.u setuphold clk/posedge d/negedge limit=198 ticks=198 limit=55 ticks=55 events=0
+ RRC_OBJECT tb.u recrem a/posedge clk/posedge limit=-1 ticks=0 limit=176 ticks=176 events=0
+ Timing violation: $setuphold hold at 1004 (module units), interval=2 limit=4, work/vlog95.v:82, scope=tb.u
++    at the pins: clock at 1000, data at 958, limits setup=261 hold=-40
+ RRC_VIOLATION 0 1004
+ RRC_COMPLETE objects=3 callbacks=1
+ PASSED
+diff --git a/ivtest/gold/recrem_shared_signed_writes-vvp-stdout.gold b/ivtest/gold/recrem_shared_signed_writes-vvp-stdout.gold
+index 63ff310b4..d64b3b3e3 100644
+--- a/ivtest/gold/recrem_shared_signed_writes-vvp-stdout.gold
++++ b/ivtest/gold/recrem_shared_signed_writes-vvp-stdout.gold
+@@ -6,6 +6,7 @@ RRC_OBJECT tb.u setuphold clk/posedge d/posedge limit=261 ticks=261 limit=-40 ti
+ RRC_OBJECT tb.u setuphold clk/posedge d/negedge limit=198 ticks=198 limit=55 ticks=55 events=0
+ RRC_OBJECT tb.u recrem a/posedge clk/posedge limit=-1 ticks=0 limit=176 ticks=176 events=0
+ Timing violation: $setuphold hold at 1004 (module units), interval=2 limit=4, ivltests/recrem_shared_signed_writes.v:12, scope=tb.u
++    at the pins: clock at 1000, data at 958, limits setup=261 hold=-40
+ RRC_VIOLATION 0 1004
+ RRC_COMPLETE objects=3 callbacks=1
+ PASSED
+diff --git a/ivtest/gold/setuphold_sdf_startup_reference_diagnostics-vlog95-vvp-stdout.gold b/ivtest/gold/setuphold_sdf_startup_reference_diagnostics-vlog95-vvp-stdout.gold
+index dd69f9bad..97cc599b6 100644
+--- a/ivtest/gold/setuphold_sdf_startup_reference_diagnostics-vlog95-vvp-stdout.gold
++++ b/ivtest/gold/setuphold_sdf_startup_reference_diagnostics-vlog95-vvp-stdout.gold
+@@ -11,8 +11,14 @@ VPI ERROR: cannot change signed SETUPHOLD reference after time advances or clock
+ SDF ERROR: ivltests/setuphold_sdf_startup_reference_late.sdf:4: SETUPHOLD limit update did not take effect in tb.b.
+ Timing violation: $setuphold hold at 101 (module units), interval=1 limit=236, work/vlog95.v:144, scope=tb.legacy
+ Timing violation: $setuphold hold at 5006 (module units), interval=1 limit=231, work/vlog95.v:126, scope=tb.a
++    at the pins: clock at 5000, data at 5006, limits setup=-4 hold=236
+ Timing violation: $setuphold hold at 6008 (module units), interval=3 limit=231, work/vlog95.v:126, scope=tb.a
++    at the pins: clock at 6000, data at 6008, limits setup=-4 hold=236
+ Timing violation: $setuphold hold at 7240 (module units), interval=231 limit=245, work/vlog95.v:126, scope=tb.b
++    at the pins: clock at 7000, data at 7240, limits setup=-8 hold=254
+ Timing violation: $setuphold hold at 8236 (module units), interval=227 limit=245, work/vlog95.v:126, scope=tb.b
++    at the pins: clock at 8000, data at 8236, limits setup=-8 hold=254
+ Timing violation: $setuphold setup at 12005 (module units), interval=15 limit=104, work/vlog95.v:125, scope=tb.a
++    at the pins: clock at 12000, data at 11990, limits setup=99 hold=64
+ Timing violation: $setuphold setup at 12009 (module units), interval=19 limit=118, work/vlog95.v:125, scope=tb.b
++    at the pins: clock at 12000, data at 11990, limits setup=109 hold=60
+diff --git a/ivtest/gold/setuphold_sdf_startup_reference_diagnostics-vvp-stdout.gold b/ivtest/gold/setuphold_sdf_startup_reference_diagnostics-vvp-stdout.gold
+index 960f454c3..4d1dc8b69 100644
+--- a/ivtest/gold/setuphold_sdf_startup_reference_diagnostics-vvp-stdout.gold
++++ b/ivtest/gold/setuphold_sdf_startup_reference_diagnostics-vvp-stdout.gold
+@@ -11,8 +11,14 @@ VPI ERROR: cannot change signed SETUPHOLD reference after time advances or clock
+ SDF ERROR: ivltests/setuphold_sdf_startup_reference_late.sdf:4: SETUPHOLD limit update did not take effect in tb.b.
+ Timing violation: $setuphold hold at 101 (module units), interval=1 limit=236, ivltests/setuphold_sdf_startup_reference.v:125, scope=tb.legacy
+ Timing violation: $setuphold hold at 5006 (module units), interval=1 limit=231, ivltests/setuphold_sdf_startup_reference.v:15, scope=tb.a
++    at the pins: clock at 5000, data at 5006, limits setup=-4 hold=236
+ Timing violation: $setuphold hold at 6008 (module units), interval=3 limit=231, ivltests/setuphold_sdf_startup_reference.v:15, scope=tb.a
++    at the pins: clock at 6000, data at 6008, limits setup=-4 hold=236
+ Timing violation: $setuphold hold at 7240 (module units), interval=231 limit=245, ivltests/setuphold_sdf_startup_reference.v:15, scope=tb.b
++    at the pins: clock at 7000, data at 7240, limits setup=-8 hold=254
+ Timing violation: $setuphold hold at 8236 (module units), interval=227 limit=245, ivltests/setuphold_sdf_startup_reference.v:15, scope=tb.b
++    at the pins: clock at 8000, data at 8236, limits setup=-8 hold=254
+ Timing violation: $setuphold setup at 12005 (module units), interval=15 limit=104, ivltests/setuphold_sdf_startup_reference.v:14, scope=tb.a
++    at the pins: clock at 12000, data at 11990, limits setup=99 hold=64
+ Timing violation: $setuphold setup at 12009 (module units), interval=19 limit=118, ivltests/setuphold_sdf_startup_reference.v:14, scope=tb.b
++    at the pins: clock at 12000, data at 11990, limits setup=109 hold=60
+diff --git a/vvp/tchk.cc b/vvp/tchk.cc
+index ce619de55..21c5d3fe9 100644
+--- a/vvp/tchk.cc
++++ b/vvp/tchk.cc
+@@ -193,6 +193,31 @@ vvp_fun_tchk_two_event::vvp_fun_tchk_two_event(int kind, int reference_edge,
+       assert(reference_condition_value <= 1 && data_condition_value <= 1);
+ }
+ 
++/*
++ * For negative limits a check looks at delayed copies of its signals, and
++ * its message has the interval and limit that hold there. Add what they
++ * correspond to at the pins of the cell, with the limits as annotated, to
++ * compare with the SDF file, a waveform or another simulator. The times are
++ * those of the delayed events, and the limits are positive magnitudes.
++ */
++static void report_pin_times(__vpiScope*scope, const char*reference_name,
++			     vvp_time64_t reference_time, vvp_time64_t reference_shift,
++			     const char*data_name,
++			     vvp_time64_t data_time, vvp_time64_t data_shift,
++			     const char*first_name, vvp_time64_t first, bool first_negative,
++			     const char*second_name, vvp_time64_t second, bool second_negative)
++{
++      if (reference_shift == data_shift) return;
++      vpi_printf("    at the pins: %s at %.15g, %s at %.15g, limits %s=%s%g %s=%s%g\n",
++		 reference_name,
++		 vpip_time_to_scaled_real(reference_time - reference_shift, scope),
++		 data_name, vpip_time_to_scaled_real(data_time - data_shift, scope),
++		 first_name, first_negative ? "-" : "",
++		 vpip_time_to_scaled_real(first, scope),
++		 second_name, second_negative ? "-" : "",
++		 vpip_time_to_scaled_real(second, scope));
++}
++
+ // Qualifiers do not have event inputs. Read the scalar at the physical event,
+ // avoiding a separately cached condition whose value would depend on fanout
+ // order when the qualifier aliases a terminal.
+@@ -615,6 +640,11 @@ void vvp_fun_tchk_recrem::violation(vvp_time64_t now, bool recovery,
+                  vpip_time_to_scaled_real(recovery ? effective_recovery() : effective_removal(), scope),
+                  file_names[vpi_tchk->file_idx_], vpi_tchk->lineno_,
+                  vpi_get_str(vpiFullName, scope));
++	// The clock is the data event of a $recrem.
++      report_pin_times(scope, "control", recovery ? now - interval : now, control_shift_,
++		       "clock", recovery ? now : now - interval, clock_shift_,
++		       "recovery", recovery_limit_, negative_recovery,
++		       "removal", removal_limit_, negative_removal);
+       notify_timing_violation(vpi_tchk, vpi_tchk->notifier_);
+ }
+ 
+@@ -1000,5 +1030,9 @@ void vvp_fun_tchk_setuphold::violation(vvp_time64_t now, bool setup,
+                  vpip_time_to_scaled_real(limit, scope),
+                  file_names[vpi_tchk->file_idx_], vpi_tchk->lineno_,
+                  vpi_get_str(vpiFullName, scope));
++      report_pin_times(scope, "clock", setup ? now : now - interval, reference_shift,
++		       "data", setup ? now - interval : now, data_transport->shift,
++		       "setup", setup_limit_, negative_setup,
++		       "hold", hold_limit_, negative_hold);
+       notify_timing_violation(vpi_tchk, vpi_tchk->notifier_);
+ }
+-- 
+2.43.0
+

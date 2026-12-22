@@ -1,16 +1,16 @@
-From 1614f2113ef02e80b539314c0a995619a28605c1 Mon Sep 17 00:00:00 2001
+From b2f7d1380967bfa2122d93f0d646e4a8b0a99747 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 16:45:24 +0000
-Subject: [PATCH 3/7] elab: implement simple module path conditions as one UDP
+Subject: [PATCH 03/19] elab: implement simple module path conditions as one
+ UDP
 Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
 
 A conditional module path such as
     if (A1 == 1'b0 && A2 == 1'b1) (B1 => Y) = ...;
 was synthesized into a chain of gates, and the simulator evaluates
 every gate of the chain on each change of its inputs. Standard cell
-libraries have such conditions on most cells, so in SDF gate-level
-simulation they cost a large part of the run time.
+libraries have such conditions on most cells.
 
 When the condition depends on at most six scalar signals and uses
 only ==, !=, &&, ||, &, |, ^, ~^, ! and ~, evaluate it for every
@@ -19,19 +19,12 @@ Conditions with the same truth table share one UDP definition. A
 UDP input treats z as x, like the gates did, so case equality, which
 can tell them apart, keeps the synthesized form, as do all other
 conditions.
-
-On a flat 38k-cell netlist this removes most XOR/XNOR/AND functors
-(138873 -> 1175 and 98550 -> 12627) and makes the simulation about
-11% faster with identical output.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
 ---
  elaborate.cc | 158 ++++++++++++++++++++++++++++++++++++++++++++++++++-
  1 file changed, 156 insertions(+), 2 deletions(-)
 
 diff --git a/elaborate.cc b/elaborate.cc
-index 43b4832c..2d6bcb1f 100644
+index 43b4832c4..2d6bcb1fe 100644
 --- a/elaborate.cc
 +++ b/elaborate.cc
 @@ -59,6 +59,7 @@

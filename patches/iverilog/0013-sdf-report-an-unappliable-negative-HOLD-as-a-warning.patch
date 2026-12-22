@@ -1,0 +1,224 @@
+From 96b678d1d8302c115d7bbde9b927e13f3e12cfe0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 18:33:00 +0000
+Subject: [PATCH 13/19] sdf: report an unappliable negative HOLD as a warning
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
+
+A negative HOLD needs VVP to shift the delayed data of a $setuphold.
+VVP refuses the shift when the delayed data was already delivered or
+queued, or when the shift leaves another check on the same delayed
+data without a positive SETUP, as with the two data edges of a latch
+that share delayed_D. The check then keeps its previous limits, but
+the SDF annotator reported a generic "SETUPHOLD limit update did not
+take effect" error.
+
+When the refused update requests a negative HOLD and the check keeps
+nonnegative limits, report it like the other unsupported negative
+limits instead, as a warning that names the limits still in effect:
+
+  sorry: negative HOLD on combined SETUPHOLD in <scope> cannot shift
+  its delayed data; keeping SETUP 400 and HOLD 0 ticks.
+
+With SETUP annotated before HOLD this is the zero HOLD that IEEE 1800
+uses for an unsatisfiable negative limit. The limits and the simulation
+are unchanged. Other refused updates still report the error.
+
+Add a test with a latch whose two $setuphold checks share delayed_D
+and whose delayed clock is shared with a $recrem, annotated with
+negative HOLD and RECOVERY limits.
+---
+ ...ative_hold_shared_sdf-iverilog-stderr.gold |  2 +
+ ...old_shared_sdf-vlog95-iverilog-stderr.gold |  2 +
+ ...red_sdf-vlog95-iverilog-vlog95-stderr.gold |  2 +
+ ...ive_hold_shared_sdf-vlog95-vvp-stdout.gold |  9 +++++
+ ...d_negative_hold_shared_sdf-vvp-stdout.gold |  9 +++++
+ .../setuphold_negative_hold_shared_sdf.sdf    | 10 +++++
+ .../setuphold_negative_hold_shared_sdf.v      | 37 +++++++++++++++++++
+ ivtest/regress-vvp.list                       |  1 +
+ .../setuphold_negative_hold_shared_sdf.json   |  9 +++++
+ vpi/sys_sdf.c                                 | 20 ++++++++++
+ 10 files changed, 101 insertions(+)
+ create mode 100644 ivtest/gold/setuphold_negative_hold_shared_sdf-iverilog-stderr.gold
+ create mode 100644 ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-iverilog-stderr.gold
+ create mode 100644 ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-iverilog-vlog95-stderr.gold
+ create mode 100644 ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-vvp-stdout.gold
+ create mode 100644 ivtest/gold/setuphold_negative_hold_shared_sdf-vvp-stdout.gold
+ create mode 100644 ivtest/ivltests/setuphold_negative_hold_shared_sdf.sdf
+ create mode 100644 ivtest/ivltests/setuphold_negative_hold_shared_sdf.v
+ create mode 100644 ivtest/vvp_tests/setuphold_negative_hold_shared_sdf.json
+
+diff --git a/ivtest/gold/setuphold_negative_hold_shared_sdf-iverilog-stderr.gold b/ivtest/gold/setuphold_negative_hold_shared_sdf-iverilog-stderr.gold
+new file mode 100644
+index 000000000..8b88c7e8e
+--- /dev/null
++++ b/ivtest/gold/setuphold_negative_hold_shared_sdf-iverilog-stderr.gold
+@@ -0,0 +1,2 @@
++ivltests/setuphold_negative_hold_shared_sdf.v:17: warning: $setuphold window in tb.u contains no simulation tick; these limits cannot trigger a violation.
++ivltests/setuphold_negative_hold_shared_sdf.v:18: warning: $setuphold window in tb.u contains no simulation tick; these limits cannot trigger a violation.
+diff --git a/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-iverilog-stderr.gold b/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-iverilog-stderr.gold
+new file mode 100644
+index 000000000..8b88c7e8e
+--- /dev/null
++++ b/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-iverilog-stderr.gold
+@@ -0,0 +1,2 @@
++ivltests/setuphold_negative_hold_shared_sdf.v:17: warning: $setuphold window in tb.u contains no simulation tick; these limits cannot trigger a violation.
++ivltests/setuphold_negative_hold_shared_sdf.v:18: warning: $setuphold window in tb.u contains no simulation tick; these limits cannot trigger a violation.
+diff --git a/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-iverilog-vlog95-stderr.gold b/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-iverilog-vlog95-stderr.gold
+new file mode 100644
+index 000000000..75ade5348
+--- /dev/null
++++ b/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-iverilog-vlog95-stderr.gold
+@@ -0,0 +1,2 @@
++work/vlog95.v:71: warning: $setuphold window in tb.u contains no simulation tick; these limits cannot trigger a violation.
++work/vlog95.v:72: warning: $setuphold window in tb.u contains no simulation tick; these limits cannot trigger a violation.
+diff --git a/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-vvp-stdout.gold b/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-vvp-stdout.gold
+new file mode 100644
+index 000000000..0bc558064
+--- /dev/null
++++ b/ivtest/gold/setuphold_negative_hold_shared_sdf-vlog95-vvp-stdout.gold
+@@ -0,0 +1,9 @@
++SDF WARNING: ivltests/setuphold_negative_hold_shared_sdf.sdf:5: sorry: negative RECOVERY limit on combined RECREM in tb.u is not currently supported; using zero.
++VPI ERROR: incompatible or late signed SETUPHOLD update
++SDF WARNING: ivltests/setuphold_negative_hold_shared_sdf.sdf:8: sorry: negative HOLD on combined SETUPHOLD in tb.u cannot shift its delayed data; keeping SETUP 400 and HOLD 0 ticks.
++VPI ERROR: cannot change signed SETUPHOLD data shift after delivery or scheduling
++SDF WARNING: ivltests/setuphold_negative_hold_shared_sdf.sdf:9: sorry: negative HOLD on combined SETUPHOLD in tb.u cannot shift its delayed data; keeping SETUP 100 and HOLD 0 ticks.
++0 Q=0
++11000000 Q=1
++20200000 Q=0
++25200000 Q=1
+diff --git a/ivtest/gold/setuphold_negative_hold_shared_sdf-vvp-stdout.gold b/ivtest/gold/setuphold_negative_hold_shared_sdf-vvp-stdout.gold
+new file mode 100644
+index 000000000..0d0d35209
+--- /dev/null
++++ b/ivtest/gold/setuphold_negative_hold_shared_sdf-vvp-stdout.gold
+@@ -0,0 +1,9 @@
++SDF WARNING: ivltests/setuphold_negative_hold_shared_sdf.sdf:5: sorry: negative RECOVERY limit on combined RECREM in tb.u is not currently supported; using zero.
++VPI ERROR: incompatible or late signed SETUPHOLD update
++SDF WARNING: ivltests/setuphold_negative_hold_shared_sdf.sdf:8: sorry: negative HOLD on combined SETUPHOLD in tb.u cannot shift its delayed data; keeping SETUP 400 and HOLD 0 ticks.
++VPI ERROR: cannot change signed SETUPHOLD data shift after delivery or scheduling
++SDF WARNING: ivltests/setuphold_negative_hold_shared_sdf.sdf:9: sorry: negative HOLD on combined SETUPHOLD in tb.u cannot shift its delayed data; keeping SETUP 100 and HOLD 0 ticks.
++10000000 Q=0
++11000000 Q=1
++20200000 Q=0
++25200000 Q=1
+diff --git a/ivtest/ivltests/setuphold_negative_hold_shared_sdf.sdf b/ivtest/ivltests/setuphold_negative_hold_shared_sdf.sdf
+new file mode 100644
+index 000000000..24892de9b
+--- /dev/null
++++ b/ivtest/ivltests/setuphold_negative_hold_shared_sdf.sdf
+@@ -0,0 +1,10 @@
++(DELAYFILE (SDFVERSION "3.0") (DESIGN "tb") (TIMESCALE 1ns)
++ (CELL (CELLTYPE "lat") (INSTANCE)
++  (TIMINGCHECK
++    (REMOVAL (posedge RESET_B) (negedge GATE) (0.200))
++    (RECOVERY (posedge RESET_B) (negedge GATE) (-0.150))
++    (SETUP (posedge D) (negedge GATE) (0.400))
++    (SETUP (negedge D) (negedge GATE) (0.100))
++    (HOLD (posedge D) (negedge GATE) (-0.350))
++    (HOLD (negedge D) (negedge GATE) (-0.050))
++  )))
+diff --git a/ivtest/ivltests/setuphold_negative_hold_shared_sdf.v b/ivtest/ivltests/setuphold_negative_hold_shared_sdf.v
+new file mode 100644
+index 000000000..3eed918c1
+--- /dev/null
++++ b/ivtest/ivltests/setuphold_negative_hold_shared_sdf.v
+@@ -0,0 +1,37 @@
++// A negative HOLD on a $setuphold whose delayed data is shared with a
++// second $setuphold and whose delayed clock is shared with a $recrem.
++// The first HOLD needs a data shift that leaves the other check's SETUP
++// negative, and the data has already been delivered when the second
++// HOLD is applied. SDF uses zero for each HOLD that VVP cannot apply and
++// keeps the SETUP, as IEEE 1800 does for unsatisfiable negative limits.
++`timescale 1ns/1ps
++`celldefine
++module lat(output reg Q, input D, input GATE, input RESET_B);
++  reg notifier;
++  wire delayed_D, delayed_GATE, delayed_RESET_B;
++  always @* if (!delayed_RESET_B) Q = 1'b0; else if (delayed_GATE) Q = delayed_D;
++  specify
++    (D => Q) = 0;
++    (negedge RESET_B => (Q+:1'b0)) = 0;
++    (posedge GATE => (Q+:D)) = 0;
++    $setuphold (negedge GATE, posedge D, 0, 0, notifier,,, delayed_GATE, delayed_D);
++    $setuphold (negedge GATE, negedge D, 0, 0, notifier,,, delayed_GATE, delayed_D);
++    $recrem (posedge RESET_B, negedge GATE, 0, 0, notifier,,, delayed_RESET_B, delayed_GATE);
++  endspecify
++endmodule
++`endcelldefine
++
++module tb;
++  reg D = 0, GATE = 0, RESET_B = 0;
++  wire Q;
++  lat u(.Q(Q), .D(D), .GATE(GATE), .RESET_B(RESET_B));
++  initial begin
++    $sdf_annotate("ivltests/setuphold_negative_hold_shared_sdf.sdf", u);
++    #5 RESET_B = 1;
++    #5 GATE = 1; #1 D = 1; #4 GATE = 0;
++    #0.2 D = 0;
++    #5 GATE = 1; #5 D = 1; #5 GATE = 0;
++    #10 $finish(0);
++  end
++  always @(Q) $display("%0t Q=%b", $realtime*1000, Q);
++endmodule
+diff --git a/ivtest/regress-vvp.list b/ivtest/regress-vvp.list
+index cc3e677de..6a3da59ea 100644
+--- a/ivtest/regress-vvp.list
++++ b/ivtest/regress-vvp.list
+@@ -906,6 +906,7 @@ setuphold_hdl_vector_data_fail	vvp_tests/setuphold_hdl_vector_data_fail.json
+ setuphold_hdl_vector_reference_fail	vvp_tests/setuphold_hdl_vector_reference_fail.json
+ setuphold_hdl_vpi_put		vvp_tests/setuphold_hdl_vpi_put.json
+ setuphold_hdl_zero		vvp_tests/setuphold_hdl_zero.json
++setuphold_negative_hold_shared_sdf	vvp_tests/setuphold_negative_hold_shared_sdf.json
+ setuphold_negative_setup_window_probe	vvp_tests/setuphold_negative_setup_window_probe.json
+ setuphold_negative_window_hdl	vvp_tests/setuphold_negative_window_hdl.json
+ setuphold_negative_window_precision	vvp_tests/setuphold_negative_window_precision.json
+diff --git a/ivtest/vvp_tests/setuphold_negative_hold_shared_sdf.json b/ivtest/vvp_tests/setuphold_negative_hold_shared_sdf.json
+new file mode 100644
+index 000000000..bdf6d1ca2
+--- /dev/null
++++ b/ivtest/vvp_tests/setuphold_negative_hold_shared_sdf.json
+@@ -0,0 +1,9 @@
++{
++    "type": "normal",
++    "source": "setuphold_negative_hold_shared_sdf.v",
++    "iverilog-args": ["-g2012", "-gspecify", "-s", "tb"],
++    "gold": "setuphold_negative_hold_shared_sdf",
++    "vlog95": {
++        "gold": "setuphold_negative_hold_shared_sdf-vlog95"
++    }
++}
+diff --git a/vpi/sys_sdf.c b/vpi/sys_sdf.c
+index 052d9c9d5..766015d92 100644
+--- a/vpi/sys_sdf.c
++++ b/vpi/sys_sdf.c
+@@ -1503,6 +1503,26 @@ static bool sdf_put_setuphold_pair(vpiHandle check, vpiHandle scope,
+                   return true;
+             }
+       }
++      // VVP could not shift the shared delayed data for a negative HOLD:
++      // the data had already been delivered or queued, or the shift does
++      // not fit another check on the same data. The check keeps its
++      // previous limits, so with SETUP annotated first this is the zero
++      // HOLD that IEEE 1800 uses for an unsatisfiable negative limit.
++      // Report it like the other unsupported negative limits.
++      if (next[1].negative && !next[0].negative) {
++            struct sdf_signed_limit kept[2] = {{0}};
++            if (sdf_get_limit_pair(check, scope, false, kept) &&
++                !kept[0].negative && !kept[1].negative) {
++                  vpi_printf("SDF WARNING: %s:%d: sorry: negative HOLD on combined "
++                             "SETUPHOLD in %s cannot shift its delayed data; keeping "
++                             "SETUP %llu and HOLD %llu ticks.\n",
++                             sdf_fname, lineno, vpi_get_str(vpiFullName, scope),
++                             (unsigned long long)kept[0].magnitude,
++                             (unsigned long long)kept[1].magnitude);
++                  update->unchanged = true;
++                  return true;
++            }
++      }
+       vpi_printf("SDF ERROR: %s:%d: SETUPHOLD limit update did not take effect in %s.\n",
+                  sdf_fname, lineno, vpi_get_str(vpiFullName, scope));
+       return false;
+-- 
+2.43.0
+

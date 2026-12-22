@@ -10,20 +10,32 @@ upstream head, never to old releases, and a patch is dropped as soon as upstream
 
 ## iverilog
 
-Source: branch `claude/sdf-speed-2` of
-[Johannes-ece/iverilog](https://github.com/Johannes-ece/iverilog), head `b9d782eb1abf`, seven
-commits on upstream master `eb2f75a2a2dc` (the locked commit). The queue is those seven
-commits, in order.
+Source: branch `claude/sdf-speed-3` of
+[Johannes-ece/iverilog](https://github.com/Johannes-ece/iverilog), head `aefa4cc4f006`, 19
+commits on upstream master `eb2f75a2a2dc` (the locked commit), linear. The queue is those 19
+commits, in order. `-sdf-exact` (patch 0019) is a vvp option, off by default.
 
 | Patch | Commit | Upstream PR |
 |---|---|---|
-| 0001 sdf: index scope children by name during annotation | `825d0121e7d6` | [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131) |
-| 0002 vvp: avoid heap allocations in module path and INTERCONNECT events | `d571d54078b2` | [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131) |
-| 0003 elab: implement simple module path conditions as one UDP | `1614f2113ef0` | none |
-| 0004 vvp: compile $realtime without arguments to an instruction | `2e231c4b4ec2` | none |
-| 0005 vvp: look up timing check terminals once | `c0db474daf58` | none |
-| 0006 vvp: get a filter's signal value without dynamic_cast | `56f7990fd3d4` | none |
-| 0007 vvp: look up combinational UDP outputs in a table | `b9d782eb1abf` | none |
+| 0001 sdf: index scope children by name during annotation | `d366a99d7a26` | [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131) (closed) |
+| 0002 vvp: avoid heap allocations in module path and INTERCONNECT events | `9f046860c77b` | [steveicarus/iverilog#2131](https://github.com/steveicarus/iverilog/pull/2131) (closed) |
+| 0003 elab: implement simple module path conditions as one UDP | `b2f7d1380967` | none |
+| 0004 vvp: compile $realtime without arguments to an instruction | `d84d8915d3e7` | none |
+| 0005 vvp: look up timing check terminals once | `ec756f966449` | none |
+| 0006 vvp: get a filter's signal value without dynamic_cast | `b189266c8ec6` | none |
+| 0007 vvp: look up combinational UDP outputs in a table | `c80747ab5437` | none |
+| 0008 vvp: keep UDP inputs only as table masks | `b10db05ac746` | none |
+| 0009 vvp: add short paths for scalar nets | `deac179d8b4d` | none |
+| 0010 vvp: improve memory locality of large netlists | `cc2197d581e3` | none |
+| 0011 vvp: add +notimingchecks to turn timing checks off | `d77a406d2c30` | none |
+| 0012 vvp: connect UDP inputs directly to the net of the UDP | `c5a963c95ff6` | none |
+| 0013 sdf: report an unappliable negative HOLD as a warning | `96b678d1d830` | none |
+| 0014 vvp: report the time of timing violations exactly | `b104e05bb172` | none |
+| 0015 vvp: add the pin times to violations of shifted timing checks | `0cd78b94e50c` | none |
+| 0016 Support pulse limits of module paths and INTERCONNECT delays | `d3b16485f65c` | none |
+| 0017 sdf: do not leave timing checks weaker than requested | `c2bf5df49677` | none |
+| 0018 docs: say when pulse limits apply | `b9ebe3e72039` | none |
+| 0019 sdf: add -sdf-exact for exact signed timing limits | `aefa4cc4f006` | none |
 
 ## openroad and opensta
 

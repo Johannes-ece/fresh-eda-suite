@@ -1,27 +1,19 @@
-From 2e231c4b4ec2d793d7fc0f196d862bba05361f91 Mon Sep 17 00:00:00 2001
+From d84d8915d3e7ad6ab691406b355554ed603ea846 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 16:51:58 +0000
-Subject: [PATCH 4/7] vvp: compile $realtime without arguments to an
+Subject: [PATCH 04/19] vvp: compile $realtime without arguments to an
  instruction
 Upstream-PR: none
-Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-2
+Patch-Branch: https://github.com/Johannes-ece/iverilog/tree/claude/sdf-speed-3
 
 Each $realtime call went through the generic VPI system function path:
 build the call, find the enclosing module, query the scaled time and
-store the result. Gate-level cell models that monitor setup and hold
-margins call $realtime in processes that run on every clock edge and
-data change, so this was a noticeable part of the run time.
+store the result.
 
 When $realtime has no arguments and the call is inside a module,
 compile it to an instruction that pushes the time scaled to that
 module's units. It uses the same computation as the VPI path, so the
 value is identical. Other uses keep the system function call.
-
-On a gate-level replay with such monitors in every flip-flop this
-saves about 20% of the CPU time with identical output.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
 ---
  vvp/codes.h    |  1 +
  vvp/compile.cc | 20 ++++++++++++++++++++
@@ -29,7 +21,7 @@ Claude-Session: https://claude.ai/code/session_01Tk1CG6yc5pySqcBau56fgC
  3 files changed, 32 insertions(+)
 
 diff --git a/vvp/codes.h b/vvp/codes.h
-index e7b0fcfd..f416cba7 100644
+index e7b0fcfd1..f416cba70 100644
 --- a/vvp/codes.h
 +++ b/vvp/codes.h
 @@ -231,6 +231,7 @@ extern bool of_PROP_STR(vthread_t thr, vvp_code_t code);
@@ -41,7 +33,7 @@ index e7b0fcfd..f416cba7 100644
  extern bool of_PUSHV_STR(vthread_t thr, vvp_code_t code);
  extern bool of_PUTC_STR_VEC4(vthread_t thr, vvp_code_t code);
 diff --git a/vvp/compile.cc b/vvp/compile.cc
-index b84fbed5..6565ae77 100644
+index b84fbed51..6565ae775 100644
 --- a/vvp/compile.cc
 +++ b/vvp/compile.cc
 @@ -2551,6 +2551,26 @@ void compile_vpi_func_call(char*label, char*name,
@@ -72,7 +64,7 @@ index b84fbed5..6565ae77 100644
  
  	/* Create a vpiHandle that bundles the call information, and
 diff --git a/vvp/vthread.cc b/vvp/vthread.cc
-index f2ebf8c7..f251b346 100644
+index f2ebf8c72..f251b3468 100644
 --- a/vvp/vthread.cc
 +++ b/vvp/vthread.cc
 @@ -5905,6 +5905,17 @@ bool of_PROP_V(vthread_t thr, vvp_code_t cp)
