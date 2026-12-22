@@ -12,6 +12,15 @@ on:
         description: "Prerelease tag to publish (empty: build and test only)"
         required: false
         default: ""
+      tools:
+        description: "Tools to build, a JSON list (a release builds all of them)"
+        required: false
+        default: '["iverilog", "verilator", "yosys", "magic", "netgen", "klayout"]'
+      openroad:
+        description: "Build OpenROAD too (a release needs it)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -32,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tool: [iverilog, verilator, yosys, magic, netgen, klayout]
+        tool: ${{ fromJSON(inputs.tools) }}
     steps:
       - uses: actions/checkout@v5
       - name: Prepare the source
@@ -53,6 +62,7 @@ jobs:
           compression-level: 0
 
   openroad:
+    if: ${{ inputs.openroad }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     strategy:
@@ -134,18 +144,26 @@ jobs:
           - {artifact: klayout, tool: klayout}
           - {artifact: openroad-baseline, tool: openroad}
           - {artifact: openroad-patched, tool: openroad}
+    # A test run that built only some tools smokes only those.
+    env:
+      BUILT: >-
+        ${{ contains(fromJSON(inputs.tools), matrix.bundle.tool) ||
+        (matrix.bundle.tool == 'openroad' && inputs.openroad) }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
+        if: env.BUILT == 'true'
         with:
           name: bundle-${{ matrix.bundle.artifact }}
           path: dl
       - name: Check and unpack
+        if: env.BUILT == 'true'
         run: |
           cd dl && sha256sum -c ./*.sha256 && cd ..
           mkdir -p b && tar -C b -xJf dl/*.tar.xz && ls b
           python3 pgo/gen_gls.py --out gls --flops 200 --depth 4 --cycles 200 --seed 3
       - name: Smoke test in ${{ matrix.image }}
+        if: env.BUILT == 'true'
         run: |
           top=$(ls b)
           docker run --rm -v "$PWD:/fes:ro" -e FES_GLS=/fes/gls ${{ matrix.image }} \
@@ -157,6 +175,7 @@ jobs:
     # test, twice each); the routed DEF, the DRC report and count and the STA report must be
     # byte-identical. Any difference fails the job, and with it the release.
     needs: openroad
+    if: ${{ inputs.openroad }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

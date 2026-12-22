@@ -1,0 +1,183 @@
+From 47c3833f33aa40520cef07b74f7060bbb36094d7 Mon Sep 17 00:00:00 2001
+From: fes <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 16:13:42 +0100
+Subject: [PATCH] Build the cell type tables of fsm_opt, fsm_expand and
+ memory_dff once
+
+fsm_opt, fsm_expand and memory_dff no longer rebuild the cell type
+table of the whole design for every module, the thread count is read
+once, and stat walks the hierarchy without copying the statistics of
+every level. Rebased onto v0.72-45 from the patch for 0.69.
+
+Patch-Branch: none (the 0.69 form: contrib/yosys-0.69-celltypes.patch of
+ https://github.com/Johannes-ece/librelane branch claude/gallant-euler-wdi9m1)
+Upstream-PR: none
+---
+ kernel/threading.cc         |  4 +++-
+ passes/cmds/stat.cc         | 16 +++++++++-------
+ passes/fsm/fsm_expand.cc    |  7 ++++++-
+ passes/fsm/fsm_opt.cc       | 14 +++++++++++---
+ passes/memory/memory_dff.cc | 11 ++++++++---
+ 5 files changed, 37 insertions(+), 15 deletions(-)
+
+diff --git a/kernel/threading.cc b/kernel/threading.cc
+index 032f97579..fdb736a01 100644
+--- a/kernel/threading.cc
++++ b/kernel/threading.cc
+@@ -43,7 +43,9 @@ void DeferredLogs::flush()
+ int ThreadPool::pool_size(int reserved_cores, int max_worker_threads)
+ {
+ #ifdef YOSYS_ENABLE_THREADS
+-	int available_threads = std::min<int>(std::thread::hardware_concurrency(), get_max_threads());
++	// Asking the OS is a file read per call, and pools are created per module.
++	static const int hardware_threads = std::thread::hardware_concurrency();
++	int available_threads = std::min<int>(hardware_threads, get_max_threads());
+ 	int num_threads = std::min(available_threads - reserved_cores, max_worker_threads);
+ 	return std::max(0, num_threads);
+ #else
+diff --git a/passes/cmds/stat.cc b/passes/cmds/stat.cc
+index 31382840d..e7187232f 100644
+--- a/passes/cmds/stat.cc
++++ b/passes/cmds/stat.cc
+@@ -739,10 +739,11 @@ struct statdata_t {
+ 	}
+ };
+ 
+-statdata_t hierarchy_worker(const TwinePool &twines, std::map<IdString, statdata_t> &mod_stat, IdString mod, int level, bool quiet = false, bool has_area = true,
++const statdata_t &hierarchy_worker(const TwinePool &twines, std::map<IdString, statdata_t> &mod_stat, IdString mod, int level, bool quiet = false, bool has_area = true,
+ 			    bool hierarchy_mode = true)
+ {
+-	statdata_t mod_data = mod_stat.at(mod);
++	// No copies: every level's maps hold an entry per module below it.
++	statdata_t &mod_data = mod_stat.at(mod);
+ 
+ 	for (auto &it : mod_data.num_submodules_by_type) {
+ 		IdString sub = twines.find(it.first);
+@@ -751,14 +752,14 @@ statdata_t hierarchy_worker(const TwinePool &twines, std::map<IdString, statdata
+ 				mod_data.print_log_line(RTLIL::unescape_id(it.first), mod_stat.at(sub).local_num_cells,
+ 							mod_stat.at(sub).local_area, mod_stat.at(sub).num_cells, mod_stat.at(sub).area,
+ 							level, has_area, hierarchy_mode);
+-			hierarchy_worker(twines, mod_stat, sub, level + 1, quiet, has_area, hierarchy_mode) * it.second;
++			hierarchy_worker(twines, mod_stat, sub, level + 1, quiet, has_area, hierarchy_mode);
+ 		}
+ 	}
+ 
+ 	return mod_data;
+ }
+ 
+-statdata_t hierarchy_builder(RTLIL::Design *design, const RTLIL::Module *top_mod, std::map<IdString, statdata_t> &mod_stat,
++const statdata_t &hierarchy_builder(RTLIL::Design *design, const RTLIL::Module *top_mod, std::map<IdString, statdata_t> &mod_stat,
+ 			     bool width_mode, dict<std::string, cell_area_t> &cell_area, string techname)
+ {
+ 	if (top_mod == nullptr)
+@@ -807,8 +808,9 @@ statdata_t hierarchy_builder(RTLIL::Design *design, const RTLIL::Module *top_mod
+ 			}
+ 		}
+ 	}
+-	mod_stat[top_mod->name] = mod_data;
+-	return mod_data;
++	statdata_t &stored = mod_stat[top_mod->name];
++	stored = std::move(mod_data);
++	return stored;
+ }
+ 
+ void read_liberty_cellarea(dict<std::string, cell_area_t> &cell_area, string liberty_file)
+@@ -1020,7 +1022,7 @@ struct StatPass : public Pass {
+ 			if (!top_mod && design->full_selection())
+ 				if (mod->get_bool_attribute(ID::top))
+ 					top_mod = mod;
+-			statdata_t data = mod_stat.at(mod->name);
++			statdata_t &data = mod_stat.at(mod->name);
+ 			if (json_mode) {
+ 				data.append_json(json, mod->name.str().c_str(), first_module, hierarchy_mode);
+ 				first_module = false;
+diff --git a/passes/fsm/fsm_expand.cc b/passes/fsm/fsm_expand.cc
+index a688bbf66..37dbb7830 100644
+--- a/passes/fsm/fsm_expand.cc
++++ b/passes/fsm/fsm_expand.cc
+@@ -298,12 +298,17 @@ struct FsmExpandPass : public Pass {
+ 		}
+ 		extra_args(args, argidx, design);
+ 
++		std::optional<NewCellTypes> ct;
+ 		for (auto mod : design->selected_modules()) {
+-			UnusedBits unused_bits(mod);
+ 			std::vector<RTLIL::Cell*> fsm_cells;
+ 			for (auto cell : mod->selected_cells())
+ 				if (cell->type == ID($fsm))
+ 					fsm_cells.push_back(cell);
++			if (fsm_cells.empty())
++				continue;
++			if (!ct)
++				ct.emplace(design);
++			UnusedBits unused_bits(mod, *ct);
+ 			for (auto c : fsm_cells) {
+ 				FsmExpand fsm_expand(c, design, mod, unused_bits, full_mode);
+ 				fsm_expand.execute();
+diff --git a/passes/fsm/fsm_opt.cc b/passes/fsm/fsm_opt.cc
+index eae91488f..067623d1a 100644
+--- a/passes/fsm/fsm_opt.cc
++++ b/passes/fsm/fsm_opt.cc
+@@ -330,11 +330,19 @@ struct FsmOptPass : public Pass {
+ 		log_header(design, "Executing FSM_OPT pass (simple optimizations of FSMs).\n");
+ 		extra_args(args, 1, design);
+ 
++		// The table of cell types covers the whole design: build it at most once,
++		// and look for unused bits only in modules that contain an FSM.
++		std::optional<NewCellTypes> ct;
+ 		for (auto mod : design->selected_modules()) {
+-			UnusedBits unused_bits(mod);
++			std::optional<UnusedBits> unused_bits;
+ 			for (auto cell : mod->selected_cells())
+-				if (cell->type == ID($fsm))
+-					FsmData::optimize_fsm(cell, mod, unused_bits);
++				if (cell->type == ID($fsm)) {
++					if (!ct)
++						ct.emplace(design);
++					if (!unused_bits)
++						unused_bits.emplace(mod, *ct);
++					FsmData::optimize_fsm(cell, mod, *unused_bits);
++				}
+ 		}
+ 	}
+ } FsmOptPass;
+diff --git a/passes/memory/memory_dff.cc b/passes/memory/memory_dff.cc
+index 1c77d733f..64a3c84dc 100644
+--- a/passes/memory/memory_dff.cc
++++ b/passes/memory/memory_dff.cc
+@@ -233,13 +233,14 @@ static bool same_clock(const MemWr &wport, const FfData &ff)
+ struct MemoryDffWorker
+ {
+ 	Module *module;
+-	ModWalker modwalker;
++	ModWalker &modwalker;
+ 	FfInitVals initvals;
+ 	FfMergeHelper merger;
+ 	bool flag_no_rw_check;
+ 
+-	MemoryDffWorker(Module *module, bool flag_no_rw_check) : module(module), modwalker(module->design, module), flag_no_rw_check(flag_no_rw_check)
++	MemoryDffWorker(Module *module, ModWalker &modwalker, bool flag_no_rw_check) : module(module), modwalker(modwalker), flag_no_rw_check(flag_no_rw_check)
+ 	{
++		modwalker.setup(module);
+ 		initvals.set(&modwalker.sigmap, module);
+ 		merger.set(&initvals, module);
+ 	}
+@@ -695,10 +696,14 @@ struct MemoryDffPass : public Pass {
+ 		}
+ 		extra_args(args, argidx, design);
+ 
++		// The walker's table of cell types covers the whole design: build it at most once.
++		std::optional<ModWalker> modwalker;
+ 		for (auto mod : design->selected_modules()) {
+ 			std::vector<Mem> memories = Mem::get_selected_memories(mod);
+ 			if (has_async_rd_port(memories)) {
+-				MemoryDffWorker worker(mod, flag_no_rw_check);
++				if (!modwalker)
++					modwalker.emplace(design);
++				MemoryDffWorker worker(mod, *modwalker, flag_no_rw_check);
+ 				worker.run(memories);
+ 			}
+ 		}
+-- 
+2.43.0
+

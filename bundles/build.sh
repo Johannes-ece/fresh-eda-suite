@@ -95,17 +95,61 @@ build_verilator() {
   make install
 }
 
+# CPython as a shared library in the bundle's own lib/: Yosys embeds it for `yosys -y` (the
+# synthesis steps of LibreLane run their scripts that way). 3.13, the minor version of the
+# LibreLane image, so its pure-Python packages (click) can join through PYTHONPATH. The
+# interpreter's commands stay out of bin/, which goes on PATH; only lib/python3.13 and
+# lib/libpython3.13.so remain.
+install_python_shared() {
+  local version=3.13.18
+  local work
+  work=$(mktemp -d)
+  dnf_install bzip2-devel xz-devel sqlite-devel libuuid-devel openssl-devel
+  curl -fsSL "https://www.python.org/ftp/python/$version/Python-$version.tar.xz" |
+    tar -C "$work" -xJ
+  (cd "$work/Python-$version" &&
+    ./configure -q --prefix="$prefix" --enable-shared --without-ensurepip >/dev/null &&
+    make -s -j"$jobs" >/dev/null && make -s install >/dev/null)
+  rm -rf "$prefix"/lib/python3.13/test "$prefix"/lib/python3.13/idlelib \
+    "$prefix"/lib/python3.13/tkinter "$prefix"/lib/python3.13/turtledemo
+  # Until the bundle's run paths are set, the build finds libpython here.
+  export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+# After the build: the interpreter's commands and build files leave the bundle.
+strip_python_shared() {
+  rm -f "$prefix"/bin/python3* "$prefix"/bin/pydoc3* "$prefix"/bin/idle3* "$prefix"/bin/2to3*
+  rm -rf "$prefix"/lib/pkgconfig "$prefix"/share/man
+}
+
 build_yosys() {
   dnf_install flex readline-devel libffi-devel tcl-devel zlib-devel
   install_bison
   pip install -q --upgrade cmake ninja
+  install_python_shared
+  local work
+  work=$(mktemp -d)
+  # The generator of the Python bindings runs in its own environment (FindPyosysEnv).
+  /opt/python/cp313-cp313/bin/python3 -m venv "$work/pyosys-env"
+  "$work/pyosys-env/bin/pip" install -q pybind11==3.1.0 cxxheaderparser==2.2.0
+  export VIRTUAL_ENV="$work/pyosys-env"
   cd "$src"
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
     -DYOSYS_USE_BUNDLED_LIBS=ON -DYOSYS_ENABLE_UNIT_TESTS=OFF \
-    -DYOSYS_SKIP_ABC_SUBMODULE_CHECK=ON -DPython3_EXECUTABLE="$python" \
+    -DYOSYS_SKIP_ABC_SUBMODULE_CHECK=ON -DYOSYS_WITH_PYTHON=ON \
+    -DPython3_EXECUTABLE="$prefix/bin/python3.13" -DPython3_ROOT_DIR="$prefix" \
     -DYOSYS_CHECKOUT_INFO="${FES_DESCRIBE:-unknown}"
   cmake --build build -j"$jobs"
   cmake --install build
+  strip_python_shared
+  # read_slang is built in; an empty plugin lets scripts written for the plugin builds
+  # (`yosys -m slang`, `plugin -i slang`) run unchanged, as in the formal bundle.
+  mkdir -p "$prefix/share/yosys/plugins"
+  echo 'int fes_slang_builtin;' | gcc -shared -fPIC -x c - -o "$prefix/share/yosys/plugins/slang.so"
+  "$prefix/bin/yosys" -q -m slang -p 'help read_slang'
+  echo 'from pyosys import libyosys as ys; import sys; print("pyosys", sys.version.split()[0])' \
+    >"$work/pyosys_check.py"
+  "$prefix/bin/yosys" -y "$work/pyosys_check.py"
   # Python tools get a portable interpreter line.
   local file
   for file in "$prefix"/bin/*; do
