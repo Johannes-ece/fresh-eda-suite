@@ -3,6 +3,9 @@
 
 Usage: bundles/prepare.py TOOL --src DIR [--variant baseline|patched] [--github-output FILE]
 
+For a bundle of several tools (a [bundles.*] table of suite.lock, e.g. formal) it only prints
+the bundle's name and its members; each member is prepared on its own.
+
 Reads suite.lock, checks out the tool's locked commit (with submodules) into DIR, applies the
 tool's patches in the patched variant (for OpenROAD also its OpenSTA patches, inside the
 submodule), and prints the bundle name and version. The version is the locked describe string
@@ -16,6 +19,7 @@ Exit code: 0, 1 if a command fails, 2 for wrong usage. Needs git and Python 3.11
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import shutil
 import subprocess
@@ -37,6 +41,28 @@ def version_of(describe: str) -> str:
     return (match.group(2) if match else describe).replace("_", ".")
 
 
+def bundle_name(bundle: str, lock: dict, github_output: Path | None) -> int:
+    """Print the name of a bundle of several tools (suite.lock [bundles.*]); fetch nothing.
+
+    Its version is the first tool's version and the first eight hex digits of the sha256 of
+    every member's `tool rev` line, so any moved commit gives a new name. With --github-output
+    also name=, version=, tools= (space-separated) and versions= (tool=describe, comma-separated).
+    """
+    tools = lock["bundles"][bundle]["tools"]
+    lines = "".join(f"{tool} {lock['tools'][tool]['rev']}\n" for tool in tools)
+    digest = hashlib.sha256(lines.encode()).hexdigest()[:8]
+    version = f"{version_of(lock['tools'][tools[0]]['describe'])}-{digest}"
+    version = re.sub(r"[^A-Za-z0-9._-]", "-", version)
+    name = f"fes-{bundle}-{version}"
+    described = ",".join(f"{tool}={lock['tools'][tool]['describe']}" for tool in tools)
+    print(f"{name} ({described})")
+    if github_output:
+        with github_output.open("a") as out:
+            out.write(f"name={name}\nversion={version}\ntools={' '.join(tools)}\n")
+            out.write(f"versions={described}\n")
+    return 0
+
+
 def main() -> int:
     """Prepare the source; see the module docstring."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -47,6 +73,8 @@ def main() -> int:
     args = parser.parse_args()
 
     lock = tomllib.loads((ROOT / "suite.lock").read_text())
+    if args.tool in lock.get("bundles", {}):
+        return bundle_name(args.tool, lock, args.github_output)
     entry = lock["tools"].get(args.tool) or lock.get("external", {}).get(args.tool)
     if entry is None:
         parser.error(f"unknown tool {args.tool}")

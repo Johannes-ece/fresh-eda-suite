@@ -12,6 +12,10 @@ on:
         description: "Prerelease tag to publish (empty: build and test only)"
         required: false
         default: ""
+      only:
+        description: "formal: build and test only the formal bundle (no release); empty: all"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -27,6 +31,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ inputs.only == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     strategy:
@@ -53,6 +58,7 @@ jobs:
           compression-level: 0
 
   openroad:
+    if: ${{ inputs.only == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     strategy:
@@ -116,9 +122,112 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+  # The formal bundle (suite.lock [bundles.formal]): each member built on its own (sv2v in
+  # ubuntu:20.04, glibc 2.31, the rest in manylinux_2_28), then joined with SymbiYosys and EQY
+  # into one tree whose libraries are bundled once.
+  formal-parts:
+    if: ${{ inputs.only == '' || inputs.only == 'formal' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [yosys, bitwuzla, boolector, yices, z3, sv2v]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prepare the source
+        id: prep
+        run: |
+          python3 bundles/prepare.py formal --src unused --github-output "$GITHUB_OUTPUT"
+          python3 bundles/prepare.py ${{ matrix.part }} --src src --github-output part.txt
+          sed -n 's/^describe=/describe=/p' part.txt >> "$GITHUB_OUTPUT"
+      - name: Build ${{ matrix.part }}
+        run: |
+          image=quay.io/pypa/manylinux_2_28_x86_64
+          if [ "${{ matrix.part }}" = sv2v ]; then image=ubuntu:20.04; fi
+          start=$(date +%s)
+          docker run --rm -v "$PWD:/w" -w /w -e FES_PART=1 \
+            -e FES_DESCRIBE="${{ steps.prep.outputs.describe }}" "$image" \
+            bash bundles/build.sh ${{ matrix.part }} /w/src /w/out ${{ steps.prep.outputs.name }}
+          echo "${{ matrix.part }}: $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formal-part-${{ matrix.part }}
+          path: out/
+          retention-days: 7
+
+  formal:
+    needs: formal-parts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: formal-part-*
+          path: parts
+          merge-multiple: true
+      - name: Prepare SymbiYosys and EQY
+        id: prep
+        run: |
+          ls -l parts
+          python3 bundles/prepare.py formal --src unused --github-output "$GITHUB_OUTPUT"
+          python3 bundles/prepare.py sby --src src/sby --github-output sby.txt
+          python3 bundles/prepare.py eqy --src src/eqy --github-output eqy.txt
+          sed -n 's/^describe=/sby=/p' sby.txt >> "$GITHUB_OUTPUT"
+          sed -n 's/^describe=/eqy=/p' eqy.txt >> "$GITHUB_OUTPUT"
+      - name: Join in manylinux_2_28
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w -e FES_PARTS=/w/parts \
+            -e FES_VERSIONS="${{ steps.prep.outputs.versions }}" \
+            -e FES_SBY_VERSION="${{ steps.prep.outputs.sby }}" \
+            -e FES_EQY_VERSION="${{ steps.prep.outputs.eqy }}" \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash bundles/build.sh formal /w/src /w/out ${{ steps.prep.outputs.name }} | tee join.log
+          grep -E '^(max GLIBC|joined:)' join.log | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-formal
+          path: out/
+          retention-days: 7
+          compression-level: 0
+
+  smoke-formal:
+    needs: formal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:20.04", "ubuntu:22.04"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-formal
+          path: dl
+      - name: Check and unpack
+        run: |
+          cd dl && sha256sum -c ./*.sha256 && cd ..
+          mkdir -p b && tar -C b -xJf dl/*.tar.xz && ls b
+      - name: Smoke test in ${{ matrix.image }}
+        # SymbiYosys and EQY take Python (>= 3.9) and make from the host; ubuntu:20.04's
+        # python3 is 3.8, so it gets python3.9 as python3.
+        run: |
+          top=$(ls b)
+          host='export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null &&
+            apt-get install -y -qq python3 make >/dev/null &&
+            if ! python3 -c "import sys; sys.exit(sys.version_info < (3, 9))"; then
+              apt-get install -y -qq python3.9 >/dev/null &&
+              ln -sf /usr/bin/python3.9 /usr/local/bin/python3; fi && python3 --version'
+          docker run --rm -v "$PWD:/fes:ro" ${{ matrix.image }} \
+            bash -c "$host && bash /fes/bundles/smoke.sh formal /fes/b/$top" | tee smoke.txt
+          grep -E '^(PASS|FAIL|smoke:)' smoke.txt | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+
   smoke:
     needs: [build, openroad]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.only == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -157,6 +266,7 @@ jobs:
     # test, twice each); the routed DEF, the DRC report and count and the STA report must be
     # byte-identical. Any difference fails the job, and with it the release.
     needs: openroad
+    if: ${{ inputs.only == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -193,9 +303,9 @@ jobs:
           retention-days: 14
 
   release:
-    needs: [smoke, identity]
+    needs: [smoke, identity, smoke-formal]
     # Only when every bundle passed its smoke tests in both images.
-    if: ${{ inputs.release != '' && success() }}
+    if: ${{ inputs.release != '' && inputs.only == '' && success() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -1,0 +1,19 @@
+# fresh-eda-suite smoke test: counter_check by bounded model checking with btormc (Boolector's
+# model checker), which SymbiYosys offers in bmc and cover modes only.
+[tasks]
+btormc
+
+[options]
+mode bmc
+depth 24
+
+[engines]
+btormc: btor btormc
+
+[script]
+read -formal counter.sv counter_check.sv
+prep -top counter_check
+
+[files]
+counter.sv
+counter_check.sv
