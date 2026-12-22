@@ -81,7 +81,8 @@ jobs:
           echo "build seconds: $(( $(date +%s) - start ))" | tee -a "$GITHUB_STEP_SUMMARY"
           grep -E '^INFO: [0-9,]+ processes' ../bazel.log | tee -a "$GITHUB_STEP_SUMMARY"
           bazelisk cquery --output=files //:openroad 2>/dev/null | head -n 1 > ../openroad-path
-          stamped=$("$(cat ../openroad-path)" -version | head -n 1)
+          # openroad -version ends the line with a space; strip trailing white space only.
+          stamped=$("$(cat ../openroad-path)" -version | head -n 1 | sed 's/[[:space:]]*$//')
           echo "openroad -version: $stamped" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$stamped" = "$OPENROAD_VERSION"
       - name: Keep the flow test of the identity check
@@ -214,7 +215,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          notes="Relocatable tool bundles (bin/ plus libraries) built on manylinux_2_28 (glibc 2.28) at the commits of suite.lock in $GITHUB_SHA, smoke-tested in ubuntu:20.04 and ubuntu:22.04 (workflow run $GITHUB_RUN_ID). tumgrid-tool-builds.yaml lists tool, version, sha256, bin_dirs and experimental. Code-only tool binaries; each tool keeps its own licence."
+          for bundle in dl/*-experimental.tar.xz; do
+            [ -e "$bundle" ] || continue
+            notes+=$'\n\n'"EXPERIMENTAL, not for production layouts: $(basename "$bundle"). Use the same tool's bundle without -experimental."
+          done
           gh release create "${{ inputs.release }}" --prerelease --target "$GITHUB_SHA" \
             --title "Tool bundles ${{ inputs.release }}" \
-            --notes "Relocatable tool bundles (bin/ plus libraries) built on manylinux_2_28 (glibc 2.28) at the commits of suite.lock in $GITHUB_SHA, smoke-tested in ubuntu:20.04 and ubuntu:22.04 (workflow run $GITHUB_RUN_ID). tumgrid-tool-builds.yaml lists tool, version, sha256 and bin_dirs. Code-only tool binaries; each tool keeps its own licence." \
+            --notes "$notes" \
             dl/*.tar.xz dl/*.sha256 dl/tumgrid-tool-builds.yaml

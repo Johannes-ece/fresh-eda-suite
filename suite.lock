@@ -240,6 +240,9 @@ sta_patches = [
   "0006-PathVisitor-evaluate-each-arc-of-an-edge-once-per-vi.patch",
 ]
 sta_patch_source = "https://github.com/Johannes-ece/OpenSTA/tree/claude/speedup-openroad"
+# The patched build is experimental, not for production layouts, until the layout work that
+# owns these patches clears them: its version ends in -experimental. Use the baseline build.
+experimental = true
 
 # Components that come in as git submodules of a tool above, at the commit that tool pins.
 # Informational: the build uses whatever the parent's submodule points to. update-lock.py

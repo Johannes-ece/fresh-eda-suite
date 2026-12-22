@@ -6,7 +6,8 @@ Usage: bundles/prepare.py TOOL --src DIR [--variant baseline|patched] [--github-
 Reads suite.lock, checks out the tool's locked commit (with submodules) into DIR, applies the
 tool's patches in the patched variant (for OpenROAD also its OpenSTA patches, inside the
 submodule), and prints the bundle name and version. The version is the locked describe string
-(or commit) with -fesN for N patches, -staM for M OpenSTA patches and -pgo. With
+(or commit) with -fesN for N patches, -staM for M OpenSTA patches, -experimental for a
+patched build that suite.lock marks experimental, and -pgo. With
 --github-output it also appends name=, version=, rev= and pgo= lines to that file.
 
 Exit code: 0, 1 if a command fails, 2 for wrong usage. Needs git and Python 3.11.
@@ -82,6 +83,8 @@ def main() -> int:
         version += f"-fes{len(patches)}"
     if sta_patches:
         version += f"-sta{len(sta_patches)}"
+    if args.variant == "patched" and entry.get("experimental", False):
+        version += "-experimental"
     pgo = args.variant == "patched" and bool(entry.get("pgo", False))
     if pgo:
         version += "-pgo"

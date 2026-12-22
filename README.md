@@ -88,7 +88,10 @@ Each bundle is smoke-tested in clean `ubuntu:20.04` and `ubuntu:22.04` container
 (patched, PGO), Verilator, Yosys with its slang front end, Magic, Netgen, KLayout (batch use:
 Ruby and Python, no Qt script binding), OpenROAD with OpenSTA (without and with
 `patches/openroad` and `patches/opensta`). `openroad -version` prints the locked commit and the
-patch level, for example `c69772094-fes3-sta6` for three OpenROAD and six OpenSTA patches.
+patch level, for example `c69772094-fes3-sta6-experimental` for three OpenROAD and six OpenSTA
+patches. The patched OpenROAD bundle is **experimental, not for production layouts**, until the
+layout work that owns its patches clears them; use the baseline OpenROAD bundle. The release
+notes and `tumgrid-tool-builds.yaml` (`experimental: true`) say the same.
 
 Before a release, baseline and patched OpenROAD route the same public design, OpenROAD's own
 `gcd_nangate45` flow test, twice each ([`bundles/identity.sh`](bundles/identity.sh)). The

@@ -4,8 +4,9 @@
 Usage: bundles/tumgrid_yaml.py --tag TAG [--repo OWNER/NAME] [--out FILE] BUNDLE.tar.xz ...
 
 For each bundle (with BUNDLE.tar.xz.sha256 next to it) one entry: tool, version, bundle file
-name, download URL of the release asset, sha256, size, bin_dirs and env. The env is empty for
-every bundle: each bundle's wrappers set what its programs need.
+name, download URL of the release asset, sha256, size, bin_dirs, env and experimental (true,
+with a note, for a version ending in -experimental). The env is empty for every bundle: each
+bundle's wrappers set what its programs need.
 
 Output: YAML on standard output, or in --out. Exit code 0, or 2 for wrong usage.
 """
@@ -18,6 +19,9 @@ import sys
 from pathlib import Path
 
 NAME = re.compile(r"^fes-(?P<tool>[a-z0-9]+(?:-(?:baseline|patched))?)-(?P<version>.+)\.tar\.xz$")
+# Set by bundles/prepare.py for a patched build that suite.lock marks experimental.
+EXPERIMENTAL = "-experimental"
+EXPERIMENTAL_NOTE = "experimental, not for production layouts; use the bundle of this tool without -experimental"
 
 
 def entry(bundle: Path, tag: str, repo: str) -> list[str]:
@@ -28,7 +32,7 @@ def entry(bundle: Path, tag: str, repo: str) -> list[str]:
     sha = Path(f"{bundle}.sha256").read_text().split()[0]
     top = bundle.name.removesuffix(".tar.xz")
     url = f"https://github.com/{repo}/releases/download/{tag}/{bundle.name}"
-    return [
+    lines = [
         f"  - tool: {match['tool']}",
         f'    version: "{match["version"]}"',
         f"    bundle: {bundle.name}",
@@ -39,6 +43,14 @@ def entry(bundle: Path, tag: str, repo: str) -> list[str]:
         "    bin_dirs: [bin]",
         "    env: {}",
     ]
+    if match["version"].endswith(EXPERIMENTAL):
+        lines += [
+            "    experimental: true",
+            f'    note: "{EXPERIMENTAL_NOTE}"',
+        ]
+    else:
+        lines.append("    experimental: false")
+    return lines
 
 
 def main() -> int:
@@ -55,6 +67,8 @@ def main() -> int:
         f"# fresh-eda-suite release {args.tag}: relocatable tool bundles built on manylinux_2_28",
         "# (glibc 2.28), smoke-tested in ubuntu:20.04 and ubuntu:22.04. Unpack a bundle anywhere",
         "# and put <top_dir>/bin on PATH. Not deployed anywhere by this file.",
+        "# Entries with experimental: true are not for production use; take the same tool's",
+        "# entry with experimental: false.",
         "tool_builds:",
     ]
     for bundle in sorted(args.bundles):
