@@ -63,6 +63,9 @@ case $tool in
     ;;
   netgen)
     check batch sh -c 'printf "puts \"netgen tcl [info patchlevel]\"\nquit\n" | netgen -batch'
+    # The Netgen commands themselves, through a script file as LibreLane calls it.
+    check commands sh -c 'printf "puts \"readnet [llength [info commands readnet]]\"\n" > c.tcl &&
+      netgen -batch source c.tcl | tee c.out && grep -q "^readnet 1" c.out'
     ;;
   klayout)
     check version klayout -b -v

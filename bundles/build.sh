@@ -138,7 +138,10 @@ build_netgen() {
   make install
   bundle_tcl "$prefix"
   relocate_scripts "$prefix"
-  sed -i '2a export TCL_LIBRARY="$FES_ROOT/share/tcl8.6" TK_LIBRARY="$FES_ROOT/share/tk8.6"' \
+  # netgenexec finds netgen.tcl (and with it every Netgen command) only through CAD_ROOT, else
+  # through the build prefix: without it `netgen -batch source FILE` does nothing and exits 0.
+  # Always this bundle's own: a CAD_ROOT meant for Magic would hide netgen.tcl as well.
+  sed -i '2a export CAD_ROOT="$FES_ROOT/lib" TCL_LIBRARY="$FES_ROOT/share/tcl8.6" TK_LIBRARY="$FES_ROOT/share/tk8.6"' \
     "$prefix/bin/netgen"
 }
 
