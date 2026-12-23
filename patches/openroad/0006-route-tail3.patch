@@ -1,0 +1,1094 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 06:58:31 +0000
+Subject: [PATCH] drt: shorter tail of detailed routing
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The last iterations of detailed routing spend most of their time on a few
+regions. Variants of a region that an earlier variant has already made
+clean are dropped; three options, off by default, change the schedule of
+the repair iterations (-single_full_reroute, -early_full_reroute,
+-early_late_settings); wires of non-default-rule nets read back from the
+database keep their taper; pin access reuses the DRC result of pairs of
+neighbouring instances that look the same to the checker; the search
+buffers are kept per thread.
+
+The new test ndr_reload checks its own result (two checks and
+exit_summary) and has no .ok file, so it is a pass/fail test.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/drt/README.md b/openroad/drt/README.md
+index 39ee5aa6e..c2e28f3af 100644
+--- a/openroad/drt/README.md
++++ b/openroad/drt/README.md
+@@ -64,6 +64,9 @@ detailed_route
+     [-save_guide_updates]
+     [-repair_pdn_vias layer]
+     [-single_step_dr]
++    [-single_full_reroute]
++    [-early_full_reroute]
++    [-early_late_settings]
+ ```
+ 
+ #### Options
+@@ -94,6 +97,9 @@ detailed_route
+ | `-clean_patches` | Clean unneeded patches during detailed routing. | 
+ | `-no_pin_access` | Disables pin access for routing. |
+ | `-save_guide_updates` | Flag to save guides updates. |
++| `-single_full_reroute` | Reroute all nets of the regions with violations once instead of twice before switching to the repair of single violations. This is faster and gives slightly different routes. |
++| `-early_full_reroute` | When repairing single violations gets stuck, first reroute all nets of the remaining regions with violations, before the much slower search with many variants per region. This can give different routes. |
++| `-early_late_settings` | When an iteration on stubborn regions does not reduce the violations, first try the higher costs of later iterations, then go on with the normal schedule. This can give different routes. |
+ | `-repair_pdn_vias` | This option is used for PDKs where M1 and M2 power rails run in parallel. |
+ 
+ #### Developer arguments
+diff --git a/openroad/drt/include/drt/TritonRoute.h b/openroad/drt/include/drt/TritonRoute.h
+index 8cf9f8fca..fab033f5c 100644
+--- a/openroad/drt/include/drt/TritonRoute.h
++++ b/openroad/drt/include/drt/TritonRoute.h
+@@ -78,6 +78,9 @@ struct ParamStruct
+   bool saveGuideUpdates = false;
+   std::string repairPDNLayerName;
+   int num_threads = 1;
++  bool singleFullReroute = false;
++  bool earlyFullReroute = false;
++  bool earlyLateSettings = false;
+ };
+ 
+ class TritonRoute : public PinAccessService
+diff --git a/openroad/drt/src/TritonRoute.cpp b/openroad/drt/src/TritonRoute.cpp
+index bf5ab3f60..bcc8a834f 100644
+--- a/openroad/drt/src/TritonRoute.cpp
++++ b/openroad/drt/src/TritonRoute.cpp
+@@ -1316,6 +1316,9 @@ void TritonRoute::setParams(const ParamStruct& params)
+     router_cfg_->MINNUMACCESSPOINT_MACROCELLPIN = params.minAccessPoints;
+   }
+   router_cfg_->SAVE_GUIDE_UPDATES = params.saveGuideUpdates;
++  router_cfg_->SINGLE_FULL_REROUTE = params.singleFullReroute;
++  router_cfg_->EARLY_FULL_REROUTE = params.earlyFullReroute;
++  router_cfg_->EARLY_LATE_SETTINGS = params.earlyLateSettings;
+   router_cfg_->REPAIR_PDN_LAYER_NAME = params.repairPDNLayerName;
+   router_cfg_->MAX_THREADS = params.num_threads;
+ }
+diff --git a/openroad/drt/src/TritonRoute.i b/openroad/drt/src/TritonRoute.i
+index 5d2b0325b..f4125fb9e 100644
+--- a/openroad/drt/src/TritonRoute.i
++++ b/openroad/drt/src/TritonRoute.i
+@@ -92,7 +92,10 @@ void detailed_route_cmd(const char* outputMazeFile,
+                         int minAccessPoints,
+                         bool saveGuideUpdates,
+                         const char* repairPDNLayerName,
+-                        int drcReportIterStep)
++                        int drcReportIterStep,
++                        bool singleFullReroute,
++                        bool earlyFullReroute,
++                        bool earlyLateSettings)
+ {
+   auto* router = ord::OpenRoad::openRoad()->getTritonRoute();
+   const int num_threads = ord::OpenRoad::openRoad()->getThreadCount();
+@@ -115,7 +118,10 @@ void detailed_route_cmd(const char* outputMazeFile,
+                     minAccessPoints,
+                     saveGuideUpdates,
+                     repairPDNLayerName,
+-                    num_threads});
++                    num_threads,
++                    singleFullReroute,
++                    earlyFullReroute,
++                    earlyLateSettings});
+   router->main();
+   router->setDistributed(false);
+ }
+diff --git a/openroad/drt/src/TritonRoute.tcl b/openroad/drt/src/TritonRoute.tcl
+index c35dff550..e2f6bb0b3 100644
+--- a/openroad/drt/src/TritonRoute.tcl
++++ b/openroad/drt/src/TritonRoute.tcl
+@@ -28,6 +28,9 @@ sta::define_cmd_args "detailed_route" {
+     [-save_guide_updates]
+     [-repair_pdn_vias layer]
+     [-single_step_dr]
++    [-single_full_reroute]
++    [-early_full_reroute]
++    [-early_late_settings]
+ }
+ 
+ proc detailed_route { args } {
+@@ -38,7 +41,8 @@ proc detailed_route { args } {
+       -top_routing_layer -verbose -remote_host -remote_port -shared_volume \
+       -cloud_size -min_access_points -repair_pdn_vias -drc_report_iter_step} \
+     flags {-disable_via_gen -distributed -clean_patches -no_pin_access \
+-           -single_step_dr -save_guide_updates}
++           -single_step_dr -save_guide_updates -single_full_reroute \
++           -early_full_reroute -early_late_settings}
+   sta::check_argc_eq0 "detailed_route" $args
+ 
+   set enable_via_gen [expr ![info exists flags(-disable_via_gen)]]
+@@ -48,6 +52,9 @@ proc detailed_route { args } {
+   # development.  It is not listed in the help string intentionally.
+   set single_step_dr [expr [info exists flags(-single_step_dr)]]
+   set save_guide_updates [expr [info exists flags(-save_guide_updates)]]
++  set single_full_reroute [expr [info exists flags(-single_full_reroute)]]
++  set early_full_reroute [expr [info exists flags(-early_full_reroute)]]
++  set early_late_settings [expr [info exists flags(-early_late_settings)]]
+ 
+   if { [info exists keys(-repair_pdn_vias)] } {
+     set repair_pdn_vias $keys(-repair_pdn_vias)
+@@ -166,7 +173,8 @@ proc detailed_route { args } {
+     $via_in_pin_bottom_layer $via_in_pin_top_layer \
+     $via_access_layer $or_seed $or_k $verbose \
+     $clean_patches $no_pin_access $single_step_dr $min_access_points \
+-    $save_guide_updates $repair_pdn_vias $drc_report_iter_step
++    $save_guide_updates $repair_pdn_vias $drc_report_iter_step \
++    $single_full_reroute $early_full_reroute $early_late_settings
+ }
+ 
+ proc detailed_route_num_drvs { args } {
+diff --git a/openroad/drt/src/dr/FlexDR.cpp b/openroad/drt/src/dr/FlexDR.cpp
+index d71275dff..9e21484b8 100644
+--- a/openroad/drt/src/dr/FlexDR.cpp
++++ b/openroad/drt/src/dr/FlexDR.cpp
+@@ -11,6 +11,8 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
++#include <deque>
++#include <exception>
+ #include <fstream>
+ #include <functional>
+ #include <iomanip>
+@@ -21,6 +23,7 @@
+ #include <map>
+ #include <memory>
+ #include <numeric>
++#include <optional>
+ #include <queue>
+ #include <set>
+ #include <sstream>
+@@ -752,8 +755,16 @@ std::vector<int> FlexDR::getWorkersOrder(
+       }
+     });
+   }
+-  std::ranges::stable_sort(
+-      order, [&](int a, int b) { return estimates[a] > estimates[b]; });
++  // The first variant of every tile goes first, since a variant that ends
++  // without markers saves the later ones of its tile.
++  std::ranges::stable_sort(order, [&](int a, int b) {
++    const int variant_a = workers_batch[a]->getVariantIndex();
++    const int variant_b = workers_batch[b]->getVariantIndex();
++    if (variant_a != variant_b) {
++      return variant_a < variant_b;
++    }
++    return estimates[a] > estimates[b];
++  });
+   return order;
+ }
+ 
+@@ -767,14 +778,18 @@ void FlexDR::processWorkersBatch(
+   // others wait for the end of the batch.
+   const std::vector<int> order = getWorkersOrder(workers_batch);
+   std::vector<double> times(workers_batch.size(), 0);
+-  ThreadException exception;
++  std::vector<std::exception_ptr> exceptions(workers_batch.size());
+ #pragma omp parallel for schedule(dynamic)
+   for (int i = 0; i < (int) order.size(); i++) {  // NOLINT
++    const int worker_idx = order[i];
+     try {
+-      const int worker_idx = order[i];
+-      const double start = omp_get_wtime();
+-      workers_batch[worker_idx]->main(getDesign());
+-      times[worker_idx] = omp_get_wtime() - start;
++      FlexDRWorker* worker = workers_batch[worker_idx].get();
++      if (!worker->isSuperseded()) {
++        const double start = omp_get_wtime();
++        worker->main(getDesign());
++        times[worker_idx] = omp_get_wtime() - start;
++        worker->recordVariantResult();
++      }
+ #pragma omp critical
+       {
+         if (router_cfg_->VERBOSE > 0) {
+@@ -782,13 +797,24 @@ void FlexDR::processWorkersBatch(
+         }
+       }
+     } catch (...) {
+-      exception.capture();
++      exceptions[worker_idx] = std::current_exception();
++    }
++  }
++#pragma omp parallel
++  FlexGridGraph::releaseSearchBuffers();
++  // Whether a superseded variant ran at all depends on the timing, so its
++  // exceptions are dropped. All others always run and are reported in order.
++  for (int i = 0; i < (int) workers_batch.size(); i++) {
++    if (exceptions[i] && !workers_batch[i]->isSuperseded()) {
++      std::rethrow_exception(exceptions[i]);
+     }
+   }
+-  exception.rethrow();
+ 
+   const frBlock* block = getDesign()->getTopBlock();
+   for (int i = 0; i < (int) workers_batch.size(); i++) {
++    if (workers_batch[i]->isSuperseded()) {
++      continue;
++    }
+     int num_gcells = 0;
+     forEachGCell(
+         *workers_batch[i], block, [&](const odb::Point&) { num_gcells++; });
+@@ -1227,9 +1253,13 @@ void FlexDR::stubbornTilesFlow(const SearchRepairArgs& args,
+   std::vector<std::vector<std::unique_ptr<FlexDRWorker>>> workers_batches(
+       route_boxes_batches.size());
+   iter_prog.total_num_workers = 0;
++  std::vector<std::atomic<int>> first_clean_variants(
++      expanded_boxes_coords.size());
+   for (int batch_id = 0; batch_id < route_boxes_batches.size(); batch_id++) {
+     auto& batch = route_boxes_batches[batch_id];
+     for (const auto worker_id : batch) {
++      int variant = 0;
++      first_clean_variants[worker_id] = std::numeric_limits<int>::max();
+       for (const auto& route_box : expanded_boxes_coords[worker_id]) {
+         for (auto drc_cost : drc_costs) {
+           for (auto marker_cost : marker_costs) {
+@@ -1240,6 +1270,8 @@ void FlexDR::stubbornTilesFlow(const SearchRepairArgs& args,
+                 createWorker(0, 0, worker_args, route_box));
+             workers_batches[batch_id].back()->setWorkerId(worker_id);
+             workers_batches[batch_id].back()->setStopOnMarkerGrowth(true);
++            workers_batches[batch_id].back()->setVariant(
++                variant++, &first_clean_variants[worker_id]);
+             iter_prog.total_num_workers++;
+           }
+         }
+@@ -2265,14 +2297,45 @@ int FlexDR::main()
+       break;
+     }
+   }
+-  const auto search_repair_args
++  auto search_repair_args
++      = strategy(router_cfg_->ROUTESHAPECOST, router_cfg_->MARKERCOST);
++  // The first full reroute that follows the initial iterations.
++  const auto full_reroute = std::ranges::find_if(
++      search_repair_args, [](const SearchRepairArgs& args) {
++        return args.ripupMode == RipUpMode::ALL && !args.followGuide;
++      });
++  std::optional<SearchRepairArgs> full_reroute_args;
++  if (router_cfg_->EARLY_FULL_REROUTE && !hasFixed
++      && full_reroute != search_repair_args.end()) {
++    full_reroute_args = *full_reroute;
++  }
++  if (router_cfg_->SINGLE_FULL_REROUTE && iter_ == 0) {
++    search_repair_args.erase(search_repair_args.begin() + 2);
++  }
++  // Iterations whose settings are tried early, each followed by one with the
++  // same settings, since stubborn tiles come second.
++  const auto normal_schedule
+       = strategy(router_cfg_->ROUTESHAPECOST, router_cfg_->MARKERCOST);
++  std::deque<int> late_iterations;
++  if (router_cfg_->EARLY_LATE_SETTINGS) {
++    late_iterations = {26, 42, 50};
++  }
+   // iter_ may start > 0 when resuming from imported DRC markers; index the
+   // strategy table by iter_ so the per-iteration parameters stay aligned.
+   while (iter_ >= 0 && iter_ < static_cast<int>(search_repair_args.size())) {
+     if (iter_ > router_cfg_->END_ITERATION) {
+       break;
+     }
++    // A full reroute can leave more violations than before, so two iterations
++    // must be left to repair them.
++    if (full_reroute_args && iter_ + 2 <= router_cfg_->END_ITERATION
++        && flow_state_machine_->isStubbornNext(
++            {.num_violations = getDesign()->getTopBlock()->getNumMarkers(),
++             .args = search_repair_args[iter_]})) {
++      search_repair_args.insert(search_repair_args.begin() + iter_,
++                                *full_reroute_args);
++      full_reroute_args.reset();
++    }
+     auto args = search_repair_args[iter_];
+     int clipSize = args.size;
+     if (args.ripupMode != RipUpMode::ALL) {
+@@ -2290,10 +2353,19 @@ int FlexDR::main()
+         args.ripupMode = RipUpMode::INCR;
+       }
+     }
++    const int num_markers_before = getDesign()->getTopBlock()->getNumMarkers();
+     searchRepair(args);
+     if (getDesign()->getTopBlock()->getNumMarkers() == 0) {
+       break;
+     }
++    if (!late_iterations.empty() && iter_ + 2 <= router_cfg_->END_ITERATION
++        && flow_state_machine_->getCurrentState() == FlexDRFlow::State::STUBBORN
++        && getDesign()->getTopBlock()->getNumMarkers() >= num_markers_before) {
++      const auto late = normal_schedule.begin() + late_iterations.front();
++      search_repair_args.insert(
++          search_repair_args.begin() + iter_ + 1, late, late + 2);
++      late_iterations.pop_front();
++    }
+     if (logger_->debugCheck(DRT, "snapshot", 1)) {
+       io::Writer writer(getDesign(), logger_);
+       writer.updateDb(db_, router_cfg_, false, true);
+diff --git a/openroad/drt/src/dr/FlexDR.h b/openroad/drt/src/dr/FlexDR.h
+index ce1a3426c..a71189be3 100644
+--- a/openroad/drt/src/dr/FlexDR.h
++++ b/openroad/drt/src/dr/FlexDR.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <deque>
+ #include <list>
+@@ -239,6 +240,9 @@ class FlexDRFlow
+ 
+   State determineNextFlow(const FlowContext& context);
+ 
++  // Whether determineNextFlow would choose the stubborn tiles flow.
++  bool isStubbornNext(const FlowContext& context) const;
++
+   State getCurrentState() const;
+ 
+   std::string getFlowName() const;
+@@ -366,6 +370,36 @@ class FlexDRWorker
+   void setRipupMode(RipUpMode in) { ripupMode_ = in; }
+   void setFollowGuide(bool in) { followGuide_ = in; }
+   void setStopOnMarkerGrowth(bool in) { stopOnMarkerGrowth_ = in; }
++  // The worker is number index of several variants of one tile, of which the
++  // first one with the fewest markers is used. first_clean is shared by them
++  // and holds the lowest number of a variant that ended without markers.
++  void setVariant(const int index, std::atomic<int>* first_clean)
++  {
++    variant_index_ = index;
++    first_clean_variant_ = first_clean;
++  }
++  int getVariantIndex() const { return variant_index_; }
++  // True when an earlier variant ended without markers, so that the result of
++  // this one cannot be used any more.
++  bool isSuperseded() const
++  {
++    return first_clean_variant_ != nullptr
++           && first_clean_variant_->load(std::memory_order_relaxed)
++                  < variant_index_;
++  }
++  // To be called when the worker has finished.
++  void recordVariantResult()
++  {
++    if (first_clean_variant_ == nullptr || isSuperseded()
++        || getBestNumMarkers() != 0) {
++      return;
++    }
++    int first = first_clean_variant_->load();
++    while (variant_index_ < first
++           && !first_clean_variant_->compare_exchange_weak(first,
++                                                           variant_index_)) {
++    }
++  }
+   void setCost(frUInt4 drcCostIn,
+                frUInt4 markerCostIn,
+                frUInt4 workerFixedShapeCostIn,
+@@ -590,6 +624,8 @@ class FlexDRWorker
+   // stop routing once the markers grow far past initNumMarkers_ (stubborn
+   // tiles only, see route_queue_markersGrew)
+   bool stopOnMarkerGrowth_{false};
++  int variant_index_{0};
++  std::atomic<int>* first_clean_variant_{nullptr};
+   std::map<FlexMazeIdx, drAccessPattern*> apSVia_;
+   std::set<FlexMazeIdx> planarHistoryMarkers_;
+   std::set<FlexMazeIdx> viaHistoryMarkers_;
+diff --git a/openroad/drt/src/dr/FlexDRFlow.cpp b/openroad/drt/src/dr/FlexDRFlow.cpp
+index 6c06d644c..49487ed59 100644
+--- a/openroad/drt/src/dr/FlexDRFlow.cpp
++++ b/openroad/drt/src/dr/FlexDRFlow.cpp
+@@ -27,6 +27,12 @@ FlexDRFlow::State FlexDRFlow::determineNextFlow(const FlowContext& context)
+   return current_state_;
+ }
+ 
++bool FlexDRFlow::isStubbornNext(const FlowContext& context) const
++{
++  FlexDRFlow next = *this;
++  return next.determineNextFlow(context) == State::STUBBORN;
++}
++
+ FlexDRFlow::State FlexDRFlow::getCurrentState() const
+ {
+   return current_state_;
+diff --git a/openroad/drt/src/dr/FlexDR_conn.cpp b/openroad/drt/src/dr/FlexDR_conn.cpp
+index bc0aea33f..53f9c4b4a 100644
+--- a/openroad/drt/src/dr/FlexDR_conn.cpp
++++ b/openroad/drt/src/dr/FlexDR_conn.cpp
+@@ -1220,24 +1220,25 @@ void FlexDRConnectivityChecker::check(int iter)
+   omp_set_num_threads(router_cfg_->MAX_THREADS);
+   for (auto& batch : batches) {
+     ProfileTask profile("batch");
++    const size_t num_nets = batch.size();
+     // prefix a = all batch
+     // net->figs
+-    std::vector<NetRouteObjs> aNetRouteObjs(batchSize);
++    std::vector<NetRouteObjs> aNetRouteObjs(num_nets);
+     // net->layer->track->indices of RouteObj
+     std::vector<PathSegsByLayerAndTrack> aHorzPathSegs(
+-        batchSize, PathSegsByLayerAndTrack(numLayers));
++        num_nets, PathSegsByLayerAndTrack(numLayers));
+     std::vector<PathSegsByLayerAndTrack> aVertPathSegs(
+-        batchSize, PathSegsByLayerAndTrack(numLayers));
++        num_nets, PathSegsByLayerAndTrack(numLayers));
+     // net->lnum->trackIdx->objIdxs
+     std::vector<PathSegsByLayerAndTrackId> aHorzVictims(
+-        batchSize, PathSegsByLayerAndTrackId(numLayers));
++        num_nets, PathSegsByLayerAndTrackId(numLayers));
+     std::vector<PathSegsByLayerAndTrackId> aVertVictims(
+-        batchSize, PathSegsByLayerAndTrackId(numLayers));
++        num_nets, PathSegsByLayerAndTrackId(numLayers));
+     // net->lnum->trackIdx->seg_start_end_pairs
+     std::vector<SpansByLayerAndTrackId> aHorzNewSegSpans(
+-        batchSize, SpansByLayerAndTrackId(numLayers));
++        num_nets, SpansByLayerAndTrackId(numLayers));
+     std::vector<SpansByLayerAndTrackId> aVertNewSegSpans(
+-        batchSize, SpansByLayerAndTrackId(numLayers));
++        num_nets, SpansByLayerAndTrackId(numLayers));
+ 
+     ProfileTask init_parallel("init-parallel");
+     // parallel
+@@ -1294,13 +1295,13 @@ void FlexDRConnectivityChecker::check(int iter)
+     // net->term/instTerm->pt_layer
+     std::vector<frOrderedIdMap<frBlockObject*,
+                                std::set<std::pair<odb::Point, frLayerNum>>>>
+-        aPin2epMap(batchSize);
+-    std::vector<std::vector<frBlockObject*>> aNetPins(batchSize);
++        aPin2epMap(num_nets);
++    std::vector<std::vector<frBlockObject*>> aNetPins(num_nets);
+     std::vector<std::map<std::pair<odb::Point, frLayerNum>, std::set<int>>>
+-        aNodeMap(batchSize);
+-    std::vector<std::vector<char>> aAdjVisited(batchSize);
+-    std::vector<std::vector<int>> aAdjPrevIdx(batchSize);
+-    std::vector<char> status(batchSize, false);
++        aNodeMap(num_nets);
++    std::vector<std::vector<char>> aAdjVisited(num_nets);
++    std::vector<std::vector<int>> aAdjPrevIdx(num_nets);
++    std::vector<char> status(num_nets, false);
+ 
+     merge_serial.done();
+     ProfileTask astar_parallel("astar-parallel");
+diff --git a/openroad/drt/src/dr/FlexDR_init.cpp b/openroad/drt/src/dr/FlexDR_init.cpp
+index b7236c0ca..713fbc190 100644
+--- a/openroad/drt/src/dr/FlexDR_init.cpp
++++ b/openroad/drt/src/dr/FlexDR_init.cpp
+@@ -3376,6 +3376,16 @@ void FlexDRWorker::init(const frDesign* design)
+     skipRouting_ = true;
+     return;
+   }
++  // The first iteration routed and checked everything. In the second one,
++  // which reroutes the nets without initial routing, a tile that has neither
++  // such nets nor markers has nothing to do, as in later iterations.
++  if (getDRIter() == 1 && getRipupMode() == RipUpMode::INCR && markers_.empty()
++      && !needRecheck_ && std::ranges::all_of(nets_, [](const auto& net) {
++           return net->getFrNet()->hasInitialRouting();
++         })) {
++    skipRouting_ = true;
++    return;
++  }
+   initGridGraph(design);
+   initMazeIdx();
+   std::unique_ptr<FlexGCWorker> gcWorker = std::make_unique<FlexGCWorker>(
+diff --git a/openroad/drt/src/dr/FlexDR_maze.cpp b/openroad/drt/src/dr/FlexDR_maze.cpp
+index 21362c94c..56c82731b 100644
+--- a/openroad/drt/src/dr/FlexDR_maze.cpp
++++ b/openroad/drt/src/dr/FlexDR_maze.cpp
+@@ -56,14 +56,6 @@ namespace drt {
+ namespace gtl = boost::polygon;
+ 
+ const int beginDebugIter = std::numeric_limits<int>::max();
+-static frSquaredDistance pt2boxDistSquare(const odb::Point& pt,
+-                                          const odb::Rect& box)
+-
+-{
+-  frCoord dx = std::max({box.xMin() - pt.x(), pt.x() - box.xMax(), 0});
+-  frCoord dy = std::max({box.yMin() - pt.y(), pt.y() - box.yMax(), 0});
+-  return (frSquaredDistance) dx * dx + (frSquaredDistance) dy * dy;
+-}
+ 
+ // prlx = -dx, prly = -dy
+ // dx > 0 : disjoint in x; dx = 0 : touching in x; dx < 0 : overlap in x
+@@ -368,20 +360,28 @@ void FlexDRWorker::modMinSpacingCostPlanarHelper(const odb::Rect& box,
+                    box.yMax() - width2 / 2);
+     gridGraph_.getIdxBox(mPinLL, mPinUR, sBox);
+   }
+-  odb::Point pt, pt1, pt2, pt3, pt4;
+-  frSquaredDistance distSquare = 0;
++  // The smallest squared distance to the box of the corners of a square around
++  // a point. The corners are all pairs of two x and two y values, so it is the
++  // sum of the smallest one in x and the smallest one in y.
++  const auto distSquare1D
++      = [halfwidth2](frCoord center, frCoord low, frCoord high) {
++          const auto dist = [low, high](frCoord v) {
++            return std::max({low - v, v - high, 0});
++          };
++          const frSquaredDistance d
++              = std::min(dist(center - halfwidth2), dist(center + halfwidth2));
++          return d * d;
++        };
+   for (int i = mIdx1.x(); i <= mIdx2.x(); i++) {
++    const frSquaredDistance distSquareX
++        = distSquare1D(gridGraph_.xCoord(i), box.xMin(), box.xMax());
++    if (distSquareX >= bloatDistSquare) {
++      continue;
++    }
+     for (int j = mIdx1.y(); j <= mIdx2.y(); j++) {
+-      gridGraph_.getPoint(pt, i, j);
+-      pt1 = {pt.x() + halfwidth2, pt.y() - halfwidth2};
+-      pt2 = {pt.x() + halfwidth2, pt.y() + halfwidth2};
+-      pt3 = {pt.x() - halfwidth2, pt.y() - halfwidth2};
+-      pt4 = {pt.x() - halfwidth2, pt.y() + halfwidth2};
+-      distSquare
+-          = std::min(pt2boxDistSquare(pt1, box), pt2boxDistSquare(pt2, box));
+-      distSquare = std::min(pt2boxDistSquare(pt3, box), distSquare);
+-      distSquare = std::min(pt2boxDistSquare(pt4, box), distSquare);
+-      if (distSquare < bloatDistSquare) {
++      const frSquaredDistance distSquareY
++          = distSquare1D(gridGraph_.yCoord(j), box.yMin(), box.yMax());
++      if (distSquareX + distSquareY < bloatDistSquare) {
+         switch (type) {
+           case subRouteShape:
+             gridGraph_.subRouteShapeCostPlanar(gridGraph_.getIdx(i, j, z),
+@@ -805,6 +805,9 @@ void FlexDRWorker::modMinSpacingCostViaHelper(const odb::Rect& box,
+   frCoord dx, dy;
+   frVia sVia;
+   frMIdx zIdx = isUpperVia ? z : z - 1;
++  // Required distance, and the prl it was looked up for.
++  std::optional<frCoord> reqDist;
++  frCoord reqDistPrl = 0;
+   for (int i = mIdx1.x(); i <= mIdx2.x(); i++) {
+     for (int j = mIdx1.y(); j <= mIdx2.y(); j++) {
+       const frMIdx idx = gridGraph_.getIdx(i, j, zIdx);
+@@ -844,12 +847,13 @@ void FlexDRWorker::modMinSpacingCostViaHelper(const odb::Rect& box,
+           }
+         }
+       }
+-      bool use_min_spacing
+-          = isBlockage && router_cfg_->USEMINSPACING_OBS && !isFatVia;
+-      frCoord reqDist = getTech()->getLayer(lNum)->getMinSpacingValue(
+-          width1, width2, prl, use_min_spacing);
+-      reqDist = std::max(reqDist, minSpacing);
+-      if (distSquare < (frSquaredDistance) reqDist * reqDist) {
++      if (!reqDist || prl != reqDistPrl) {
++        reqDist = std::max(getTech()->getLayer(lNum)->getMinSpacingValue(
++                               width1, width2, prl, use_min_spacing),
++                           minSpacing);
++        reqDistPrl = prl;
++      }
++      if (distSquare < (frSquaredDistance) *reqDist * *reqDist) {
+         switch (type) {
+           case subRouteShape:
+             gridGraph_.subRouteShapeCostVia(idx, ndr);  // safe access
+@@ -2028,6 +2032,9 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
+   // end-of-line PARALLELEDGE, a spacing-table INFLUENCE).
+   int marker_bound = getNumMarkers();
+   while (!rerouteQueue.empty()) {
++    if (isSuperseded()) {
++      break;
++    }
+     auto& entry = rerouteQueue.front();
+     frBlockObject* obj = entry.block;
+     bool doRoute = entry.doRoute;
+diff --git a/openroad/drt/src/dr/FlexGridGraph.h b/openroad/drt/src/dr/FlexGridGraph.h
+index 7e2f8c278..d9d48a4b3 100644
+--- a/openroad/drt/src/dr/FlexGridGraph.h
++++ b/openroad/drt/src/dr/FlexGridGraph.h
+@@ -1035,63 +1035,11 @@ class FlexGridGraph
+   // must be safe access because idx1 and idx2 may be invalid
+   void setGuide(frMIdx x1, frMIdx y1, frMIdx x2, frMIdx y2, frMIdx z)
+   {
+-    if (!clipToNodes(x1, y1, x2, y2)) {
+-      return;
+-    }
+-    const uint8_t val = defaultGuide_ ? 0 : 1;
+-    switch (getZDir(z).getValue()) {
+-      case odb::dbTechLayerDir::HORIZONTAL:
+-        for (int i = y1; i <= y2; i++) {
+-          const frMIdx idx1 = getIdx(x1, i, z);
+-          const frMIdx idx2 = getIdx(x2, i, z);
+-          for (frMIdx idx = idx1; idx <= idx2; ++idx) {
+-            nodes_[idx].guideDiffersFromDefault = val;
+-          }
+-        }
+-        break;
+-      case odb::dbTechLayerDir::VERTICAL:
+-        for (int i = x1; i <= x2; i++) {
+-          const frMIdx idx1 = getIdx(i, y1, z);
+-          const frMIdx idx2 = getIdx(i, y2, z);
+-          for (frMIdx idx = idx1; idx <= idx2; ++idx) {
+-            nodes_[idx].guideDiffersFromDefault = val;
+-          }
+-        }
+-        break;
+-      case odb::dbTechLayerDir::NONE:
+-        std::cout << "Error: Invalid preferred direction on layer " << z << ".";
+-        break;
+-    }
++    fillGuide(x1, y1, x2, y2, z, !defaultGuide_);
+   }
+   void resetGuide(frMIdx x1, frMIdx y1, frMIdx x2, frMIdx y2, frMIdx z)
+   {
+-    if (!clipToNodes(x1, y1, x2, y2)) {
+-      return;
+-    }
+-    const uint8_t val = defaultGuide_ ? 1 : 0;
+-    switch (getZDir(z).getValue()) {
+-      case odb::dbTechLayerDir::HORIZONTAL:
+-        for (int i = y1; i <= y2; i++) {
+-          const frMIdx idx1 = getIdx(x1, i, z);
+-          const frMIdx idx2 = getIdx(x2, i, z);
+-          for (frMIdx idx = idx1; idx <= idx2; ++idx) {
+-            nodes_[idx].guideDiffersFromDefault = val;
+-          }
+-        }
+-        break;
+-      case odb::dbTechLayerDir::VERTICAL:
+-        for (int i = x1; i <= x2; i++) {
+-          const frMIdx idx1 = getIdx(i, y1, z);
+-          const frMIdx idx2 = getIdx(i, y2, z);
+-          for (frMIdx idx = idx1; idx <= idx2; ++idx) {
+-            nodes_[idx].guideDiffersFromDefault = val;
+-          }
+-        }
+-        break;
+-      case odb::dbTechLayerDir::NONE:
+-        std::cout << "Error: Invalid preferred direction on layer " << z << ".";
+-        break;
+-    }
++    fillGuide(x1, y1, x2, y2, z, defaultGuide_);
+   }
+   void setGraphics(AbstractDRGraphics* g) { graphics_ = g; }
+ 
+@@ -1159,6 +1107,9 @@ class FlexGridGraph
+   void resetPrevNodeDir();
+   void resetSrc();
+   void resetDst();
++  // Frees the search buffers of the calling thread, which otherwise keep the
++  // size of its largest search.
++  static void releaseSearchBuffers();
+   bool search(std::vector<FlexMazeIdx>& connComps,
+               drPin* nextPin,
+               std::vector<FlexMazeIdx>& path,
+@@ -1524,6 +1475,33 @@ class FlexGridGraph
+     z += (dir == frDirEnum::U) - (dir == frDirEnum::D);
+     dir = oppositeDir(dir);
+   }
++  // Sets guideDiffersFromDefault in a range of a layer.
++  void fillGuide(frMIdx x1,
++                 frMIdx y1,
++                 frMIdx x2,
++                 frMIdx y2,
++                 frMIdx z,
++                 bool differs)
++  {
++    if (!clipToNodes(x1, y1, x2, y2)) {
++      return;
++    }
++    if (getZDir(z) == odb::dbTechLayerDir::NONE) {
++      std::cout << "Error: Invalid preferred direction on layer " << z << ".";
++      return;
++    }
++    const bool is_horz = getZDir(z) == odb::dbTechLayerDir::HORIZONTAL;
++    const frMIdx first_line = is_horz ? y1 : x1;
++    const frMIdx last_line = is_horz ? y2 : x2;
++    const frMIdx count = is_horz ? x2 - x1 + 1 : y2 - y1 + 1;
++    for (frMIdx line = first_line; line <= last_line; ++line) {
++      Node* const nodes
++          = &nodes_[is_horz ? getIdx(x1, line, z) : getIdx(line, y1, z)];
++      for (frMIdx i = 0; i < count; ++i) {
++        nodes[i].guideDiffersFromDefault = differs;
++      }
++    }
++  }
+   // True when a search step ends at the node: every node but a pass-through
+   // node that is neither a source nor a destination.
+   static bool isSearchStop(const Node& node)
+diff --git a/openroad/drt/src/dr/FlexGridGraph_maze.cpp b/openroad/drt/src/dr/FlexGridGraph_maze.cpp
+index ab5565d90..cec295d0e 100644
+--- a/openroad/drt/src/dr/FlexGridGraph_maze.cpp
++++ b/openroad/drt/src/dr/FlexGridGraph_maze.cpp
+@@ -1386,6 +1386,28 @@ uint32_t FlexGridGraph::expandCompact(CompactWavefront& wavefront,
+   return best;
+ }
+ 
++namespace {
++
++struct SearchBuffers
++{
++  CompactWavefront wavefront;
++  CompactSearch search;
++};
++
++// One set of buffers per thread serves all workers.
++SearchBuffers& getSearchBuffers()
++{
++  static thread_local SearchBuffers buffers;
++  return buffers;
++}
++
++}  // namespace
++
++void FlexGridGraph::releaseSearchBuffers()
++{
++  getSearchBuffers() = SearchBuffers();
++}
++
+ template <bool kNdr>
+ std::optional<bool> FlexGridGraph::searchCompact(
+     const std::vector<FlexMazeIdx>& sources,
+@@ -1399,12 +1421,11 @@ std::optional<bool> FlexGridGraph::searchCompact(
+ {
+   constexpr uint32_t kNone = CompactWavefront::kNone;
+   constexpr frCoord kMaxCoord = std::numeric_limits<frCoord>::max();
+-  // One set of buffers per thread serves all workers.
+-  static thread_local CompactWavefront wavefront;
+-  static thread_local CompactSearch search;
++  CompactWavefront& wavefront = getSearchBuffers().wavefront;
++  CompactSearch& search = getSearchBuffers().search;
+   initCompactSearch(search, dst_idx1, dst_idx2, center_pt, route_with_jumpers);
+ 
+-  const auto get_est = [](const FlexMazeIdx& idx) {
++  const auto get_est = [&](const FlexMazeIdx& idx) {
+     return search.est_x[idx.x()] + search.est_y[idx.y()]
+            + search.layers[idx.z()].est_z;
+   };
+diff --git a/openroad/drt/src/drt-global.h b/openroad/drt/src/drt-global.h
+index c587d8ce4..bbd62798a 100644
+--- a/openroad/drt/src/drt-global.h
++++ b/openroad/drt/src/drt-global.h
+@@ -67,6 +67,15 @@ struct RouterConfiguration
+   bool DO_PA = true;
+   bool SINGLE_STEP_DR = false;
+   bool SAVE_GUIDE_UPDATES = false;
++  // Leave out the second iteration that reroutes all nets of the regions with
++  // violations, and start repairing the violations earlier.
++  bool SINGLE_FULL_REROUTE = false;
++  // Before the first stubborn tiles iteration, reroute all nets of the regions
++  // that still have violations.
++  bool EARLY_FULL_REROUTE = false;
++  // Try the higher costs of later iterations as soon as a stubborn tiles
++  // iteration does not reduce the violations.
++  bool EARLY_LATE_SETTINGS = false;
+ 
+   std::string VIAINPIN_BOTTOMLAYER_NAME;
+   std::string VIAINPIN_TOPLAYER_NAME;
+diff --git a/openroad/drt/src/io/io.cpp b/openroad/drt/src/io/io.cpp
+index 5bb46f600..f83a30f76 100644
+--- a/openroad/drt/src/io/io.cpp
++++ b/openroad/drt/src/io/io.cpp
+@@ -591,6 +591,20 @@ void io::Parser::getSBoxCoords(odb::dbSBox* box,
+   width = w;
+ }
+ 
++// Whether any path of the wire is routed with a non-default rule.
++static bool wireUsesRule(odb::dbWire* wire)
++{
++  odb::dbWireDecoder decoder;
++  decoder.begin(wire);
++  for (auto op = decoder.next(); op != odb::dbWireDecoder::END_DECODE;
++       op = decoder.next()) {
++    if (op == odb::dbWireDecoder::RULE) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ void io::Parser::updateNetRouting(frNet* netIn, odb::dbNet* net)
+ {
+   // Mirror the watermark property for both imported and reused nets so the
+@@ -709,6 +723,12 @@ void io::Parser::updateNetRouting(frNet* netIn, odb::dbNet* net)
+   odb::dbWireDecoder decoder;
+ 
+   if (!net->isSpecial() && net->getWire() != nullptr) {
++    // The router writes the paths of a net with a non-default rule with that
++    // rule, and only tapered paths without it. Wires that do not use the rule
++    // at all were routed before the net got it and are not tapered.
++    const bool uses_rule
++        = net->getNonDefaultRule() != nullptr && wireUsesRule(net->getWire());
++    odb::dbTechLayerRule* path_rule = nullptr;
+     decoder.begin(net->getWire());
+     odb::dbWireDecoder::OpCode pathId = decoder.next();
+     if (decoder.getWireType() == odb::dbWireType::FIXED) {
+@@ -757,6 +777,7 @@ void io::Parser::updateNetRouting(frNet* netIn, odb::dbNet* net)
+           case odb::dbWireDecoder::JUNCTION:
+           case odb::dbWireDecoder::SHORT:
+           case odb::dbWireDecoder::VWIRE:
++            path_rule = nullptr;
+             prevLayer = decoder.getLayer();
+             layerName = prevLayer->getName();
+             if (getTech()->name2layer_.find(layerName)
+@@ -814,9 +835,11 @@ void io::Parser::updateNetRouting(frNet* netIn, odb::dbNet* net)
+             break;
+           case odb::dbWireDecoder::ITERM:
+           case odb::dbWireDecoder::BTERM:
+-          case odb::dbWireDecoder::RULE:
+           case odb::dbWireDecoder::END_DECODE:
+             break;
++          case odb::dbWireDecoder::RULE:
++            path_rule = decoder.getRule();
++            break;
+           default:
+             break;
+         }
+@@ -878,6 +901,10 @@ void io::Parser::updateNetRouting(frNet* netIn, odb::dbNet* net)
+             styleWidth = layer->getWidth();
+           }
+         }
++        if (path_rule != nullptr) {
++          styleWidth = std::max<frCoord>(styleWidth, path_rule->getWidth());
++        }
++        tmpP->setTapered(uses_rule && path_rule == nullptr);
+         width = getTech()->name2layer_[layerName]->getWidth();
+         auto defaultBeginExt = width / 2;
+         auto defaultEndExt = width / 2;
+@@ -925,6 +952,7 @@ void io::Parser::updateNetRouting(frNet* netIn, odb::dbNet* net)
+           }
+           auto viaDef = getTech()->name2via_[viaName];
+           auto tmpP = std::make_unique<frVia>(viaDef, p);
++          tmpP->setTapered(uses_rule && path_rule == nullptr);
+           tmpP->addToNet(netIn);
+           netIn->addVia(std::move(tmpP));
+         }
+diff --git a/openroad/drt/src/pa/FlexPA.h b/openroad/drt/src/pa/FlexPA.h
+index a63307ce1..97355f8e7 100644
+--- a/openroad/drt/src/pa/FlexPA.h
++++ b/openroad/drt/src/pa/FlexPA.h
+@@ -8,6 +8,7 @@
+ #include <limits>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <set>
+ #include <string>
+@@ -205,6 +206,12 @@ class FlexPA
+   };
+   std::unordered_map<odb::dbInst*, SavedInst> swapped_insts_;
+   std::map<std::pair<int, int>, bool> same_master_geom_cache_;
++  // Results of the DRC check between two neighboring instances, reused for
++  // pairs that look the same to the checker (see getRowEdgeKey). Only used
++  // while all rows are processed, as nothing else changes meanwhile.
++  bool reuse_row_edge_vios_ = false;
++  std::map<std::vector<int64_t>, bool> row_edge_vios_;
++  std::mutex row_edge_vios_mutex_;
+   std::string remote_host_;
+   uint16_t remote_port_ = -1;
+   std::string shared_vol_;
+@@ -1063,6 +1070,23 @@ class FlexPA
+                   FlexDPNode* curr_node,
+                   const std::vector<frInst*>& insts);
+ 
++  /**
++   * @brief Describes all that the DRC check between the access patterns of two
++   * neighboring instances depends on.
++   *
++   * The check only sees the fixed shapes of the two instances, given by their
++   * unique classes and distance, and the vias in objs, which are those at the
++   * facing sides of the two patterns. In addition the checker looks at which
++   * shapes share a net, at some properties of these nets, and at the position
++   * relative to the manufacturing grid.
++   *
++   * @return the key, empty if the result must not be reused
++   */
++  std::vector<int64_t> getRowEdgeKey(
++      frInst* prev_inst,
++      frInst* curr_inst,
++      const std::vector<std::pair<frConnFig*, frBlockObject*>>& objs) const;
++
+   /**
+    * @brief Auxilary to determine DRVs.
+    *
+diff --git a/openroad/drt/src/pa/FlexPA_row_pattern.cpp b/openroad/drt/src/pa/FlexPA_row_pattern.cpp
+index a85abecd5..270692e27 100644
+--- a/openroad/drt/src/pa/FlexPA_row_pattern.cpp
++++ b/openroad/drt/src/pa/FlexPA_row_pattern.cpp
+@@ -2,10 +2,13 @@
+ // Copyright (c) 2019-2025, The OpenROAD Authors
+ 
+ #include <algorithm>
++#include <cstdint>
+ #include <iostream>
+ #include <iterator>
+ #include <limits>
+ #include <memory>
++#include <mutex>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -136,6 +139,8 @@ std::vector<frInst*> FlexPA::getAdjacentInstancesCluster(frInst* inst) const
+ 
+ void FlexPA::prepPatternInstRows(std::vector<std::vector<frInst*>> inst_rows)
+ {
++  row_edge_vios_.clear();
++  reuse_row_edge_vios_ = true;
+   ThreadException exception;
+   int cnt = 0;
+   if (isDistributed()) {
+@@ -228,6 +233,8 @@ void FlexPA::prepPatternInstRows(std::vector<std::vector<frInst*>> inst_rows)
+       }
+     }
+   }
++  reuse_row_edge_vios_ = false;
++  row_edge_vios_.clear();
+   exception.rethrow();
+   if (router_cfg_->VERBOSE > 0) {
+     logger_->info(DRT, 84, "  Complete {} groups.", cnt);
+@@ -442,6 +449,80 @@ void FlexPA::genInstRowPatternPrint(
+   }
+ }
+ 
++std::vector<int64_t> FlexPA::getRowEdgeKey(
++    frInst* prev_inst,
++    frInst* curr_inst,
++    const std::vector<std::pair<frConnFig*, frBlockObject*>>& objs) const
++{
++  const odb::Point prev_origin = prev_inst->getTransform().getOffset();
++  const odb::Point curr_origin = curr_inst->getTransform().getOffset();
++  // Integer division rounds differently below zero, so results are only
++  // shared between pairs at positive coordinates.
++  constexpr frCoord kMargin = 10000;
++  const odb::Rect prev_box = prev_inst->getBoundaryBBox();
++  const odb::Rect curr_box = curr_inst->getBoundaryBBox();
++  if (std::min({prev_box.xMin(),
++                prev_box.yMin(),
++                curr_box.xMin(),
++                curr_box.yMin(),
++                prev_origin.x(),
++                prev_origin.y()})
++      < kMargin) {
++    return {};
++  }
++  const int grid
++      = std::max<int>(1, getDesign()->getTech()->getManufacturingGrid());
++  std::vector<int64_t> key{
++      reinterpret_cast<int64_t>(unique_insts_.getUniqueClass(prev_inst)),
++      reinterpret_cast<int64_t>(unique_insts_.getUniqueClass(curr_inst)),
++      curr_origin.x() - prev_origin.x(),
++      curr_origin.y() - prev_origin.y(),
++      prev_origin.x() % grid,
++      prev_origin.y() % grid};
++  // Nets are numbered in order of appearance. The checker always knows the two
++  // nets for floating supply shapes, so they come first. An open signal pin is
++  // checked like one with a net of its own.
++  std::vector<const frBlockObject*> owners{
++      design_->getTopBlock()->getFakeVSSNet(),
++      design_->getTopBlock()->getFakeVDDNet()};
++  for (frInst* inst : {prev_inst, curr_inst}) {
++    for (const auto& inst_term : inst->getInstTerms()) {
++      const frNet* net = inst_term->getNet();
++      if (net == nullptr && inst_term->getTerm()->getType().isSupply()) {
++        key.push_back(-1);
++        continue;
++      }
++      const frBlockObject* owner = net;
++      if (net == nullptr) {
++        owner = inst_term.get();
++      }
++      const auto it = std::ranges::find(owners, owner);
++      key.push_back(it - owners.begin());
++      if (it == owners.end()) {
++        owners.push_back(owner);
++        key.push_back(net == nullptr
++                          ? 0
++                          : (net->isSpecial() ? 1 : 0)
++                                + (net->getType().isSupply() ? 2 : 0));
++      }
++    }
++  }
++  // The rule of a net only counts for the vias, not for the fixed shapes.
++  for (const auto& [fig, owner] : objs) {
++    const auto via = static_cast<const frVia*>(fig);
++    const odb::Point origin = via->getOrigin();
++    key.push_back(reinterpret_cast<int64_t>(via->getViaDef()));
++    key.push_back(origin.x() - prev_origin.x());
++    key.push_back(origin.y() - prev_origin.y());
++    key.push_back(std::ranges::find(owners, owner) - owners.begin());
++    key.push_back(owner->typeId() == frcNet
++                      ? reinterpret_cast<int64_t>(
++                            static_cast<frNet*>(owner)->getNondefaultRule())
++                      : 0);
++  }
++  return key;
++}
++
+ int FlexPA::getEdgeCost(FlexDPNode* prev_node,
+                         FlexDPNode* curr_node,
+                         const std::vector<frInst*>& insts)
+@@ -470,7 +551,25 @@ int FlexPA::getEdgeCost(FlexDPNode* prev_node,
+   addAccessPatternObj(
+       curr_inst, curr_pin_access_pattern, objs, temp_vias, false);
+ 
+-  const bool has_vio = !genPatternsGC({prev_inst, curr_inst}, objs, Edge);
++  std::vector<int64_t> key;
++  if (reuse_row_edge_vios_ && !objs.empty() && !graphics_) {
++    key = getRowEdgeKey(prev_inst, curr_inst, objs);
++  }
++  std::optional<bool> known_vio;
++  if (!key.empty()) {
++    const std::lock_guard<std::mutex> lock(row_edge_vios_mutex_);
++    const auto it = row_edge_vios_.find(key);
++    if (it != row_edge_vios_.end()) {
++      known_vio = it->second;
++    }
++  }
++  const bool has_vio = known_vio.has_value()
++                           ? *known_vio
++                           : !genPatternsGC({prev_inst, curr_inst}, objs, Edge);
++  if (!key.empty() && !known_vio.has_value()) {
++    const std::lock_guard<std::mutex> lock(row_edge_vios_mutex_);
++    row_edge_vios_.emplace(std::move(key), has_vio);
++  }
+   if (!has_vio) {
+     const int prev_node_cost = prev_node->getNodeCost();
+     const int curr_node_cost = curr_node->getNodeCost();
+diff --git a/openroad/drt/test/BUILD b/openroad/drt/test/BUILD
+index 18620aa5e..41f69a1a9 100644
+--- a/openroad/drt/test/BUILD
++++ b/openroad/drt/test/BUILD
+@@ -52,8 +52,10 @@ COMPULSORY_TESTS = [
+ PASSFAIL_TESTS = [
+     "eol_two_sides",
++    "ndr_reload",
+ ]
+
+ ALL_TESTS = COMPULSORY_TESTS + PASSFAIL_TESTS
+
+ BIG_TESTS = [
++    "ndr_reload",
+     "ndr_vias1",
+     "ndr_vias2",
+     "ndr_no_auto_taper",
+diff --git a/openroad/drt/test/ndr_reload.tcl b/openroad/drt/test/ndr_reload.tcl
+new file mode 100644
+index 000000000..e00e110c2
+--- /dev/null
++++ b/openroad/drt/test/ndr_reload.tcl
+@@ -0,0 +1,28 @@
++# Wires of nets with a non-default rule that are read back from the database
++# keep their tapering near the pins, so routing them again finds no violations.
++source "helpers.tcl"
++read_lef "sky130hd/sky130hd.tlef"
++read_lef "sky130hd/sky130hd_std_cell.lef"
++read_def "gcd_sky130hd.def"
++read_guides "gcd_sky130hd.guide"
++
++create_ndr -name NDR_2S \
++  -spacing { li1 0.34 met1 0.28 met2 0.28 met3 0.6 met4 0.6 met5 3.2 }
++
++assign_ndr -ndr NDR_2S -net clk
++assign_ndr -ndr NDR_2S -net clknet_0_clk
++assign_ndr -ndr NDR_2S -net clknet_2_0__leaf_clk
++assign_ndr -ndr NDR_2S -net clknet_2_1__leaf_clk
++assign_ndr -ndr NDR_2S -net clknet_2_2__leaf_clk
++assign_ndr -ndr NDR_2S -net clknet_2_3__leaf_clk
++
++set_routing_layers -signal met1-met5
++detailed_route -verbose 0
++check "first run" { detailed_route_num_drvs } 0
++
++# pin_access drops the routes in memory, so the next run reads them back.
++pin_access -verbose 0
++detailed_route -verbose 0 -droute_end_iter 0
++check "routes read back" { detailed_route_num_drvs } 0
++
++exit_summary

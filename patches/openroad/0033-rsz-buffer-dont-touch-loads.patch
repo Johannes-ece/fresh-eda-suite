@@ -1,0 +1,344 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 19:00:20 +0000
+Subject: [PATCH] rsz: leave dont_touch loads on the driver when buffering
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+repair_design and the split-load move tried to move the pins of
+dont_touch instances behind a new buffer (RSZ-3006). These loads now
+stay on the driver's net and count against its fanout; the others are
+buffered.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/rsz/src/RepairDesign.cc b/openroad/rsz/src/RepairDesign.cc
+index 52097368f..1d7692d9f 100644
+--- a/openroad/rsz/src/RepairDesign.cc
++++ b/openroad/rsz/src/RepairDesign.cc
+@@ -918,11 +918,7 @@ bool RepairDesign::performGainBuffering(sta::Net* net,
+         sinks.push_back({const_cast<sta::Pin*>(pin), req_path, 0.0, 0});
+         load += sinks.back().capacitance(network_, resizer_->tgt_slew_corner_);
+       } else {
+-        logger_->warn(RSZ,
+-                      143,
+-                      "dont-touch instance {} ignored when buffering net {}",
+-                      network_->name(inst),
+-                      network_->name(net));
++        warnDontTouchLoad(inst, net);
+       }
+     } else if (pin != drvr_pin && network_->isTopLevelPort(pin)
+                && network_->direction(pin)->isAnyOutput()) {
+@@ -1435,7 +1431,9 @@ void RepairDesign::repairNet(sta::Net* net,
+         repaired_net = true;
+ 
+         debugPrint(logger_, RSZ, "repair_net", 3, "fanout violation");
+-        LoadRegion region = findLoadRegions(net, drvr_pin, max_fanout);
++        int dont_touch_loads;
++        LoadRegion region
++            = findLoadRegions(net, drvr_pin, max_fanout, dont_touch_loads);
+         corner_ = corner;
+         makeRegionRepeaters(region,
+                             max_fanout,
+@@ -1445,6 +1443,21 @@ void RepairDesign::repairNet(sta::Net* net,
+                             check_cap,
+                             max_length,
+                             resize_drvr);
++        // The dont_touch loads use up a part of the driver's fanout.
++        if (dont_touch_loads > 0 && region.pins_.size() > 1
++            && region.pins_.size() <= max_fanout
++            && region.pins_.size() + dont_touch_loads > max_fanout) {
++          sta::PinSeq repeater_inputs;
++          const odb::Point loc = findClosedPinLoc(drvr_pin, region.pins_);
++          makeFanoutRepeater(region.pins_,
++                             repeater_inputs,
++                             region.bbox_,
++                             loc,
++                             check_slew,
++                             check_cap,
++                             max_length,
++                             resize_drvr);
++        }
+       }
+     }
+ 
+@@ -2397,9 +2410,21 @@ LoadRegion::LoadRegion(sta::PinSeq& pins, odb::Rect& bbox)
+ 
+ LoadRegion RepairDesign::findLoadRegions(const sta::Net* net,
+                                          const sta::Pin* drvr_pin,
+-                                         int max_fanout)
++                                         int max_fanout,
++                                         int& dont_touch_loads)
+ {
+-  sta::PinSeq loads = findLoads(drvr_pin);
++  sta::PinSeq loads;
++  dont_touch_loads = 0;
++  for (const sta::Pin* load : findLoads(drvr_pin)) {
++    // The pins of a dont_touch instance stay on the net of the driver.
++    const sta::Instance* inst = network_->instance(load);
++    if (resizer_->dontTouch(inst)) {
++      warnDontTouchLoad(inst, net);
++      dont_touch_loads++;
++    } else {
++      loads.push_back(load);
++    }
++  }
+   odb::Rect bbox = findBbox(loads);
+   LoadRegion region(loads, bbox);
+   if (graphics_) {
+@@ -2599,6 +2624,16 @@ odb::Rect RepairDesign::findBbox(sta::PinSeq& pins)
+   return bbox;
+ }
+ 
++void RepairDesign::warnDontTouchLoad(const sta::Instance* inst,
++                                     const sta::Net* net)
++{
++  logger_->warn(RSZ,
++                143,
++                "dont-touch instance {} ignored when buffering net {}",
++                network_->name(inst),
++                network_->name(net));
++}
++
+ sta::PinSeq RepairDesign::findLoads(const sta::Pin* drvr_pin)
+ {
+   sta::PinSeq loads;
+@@ -2715,10 +2750,24 @@ bool RepairDesign::makeRepeater(
+              units_->distanceUnit()->asString(dbuToMeters(x), 1),
+              units_->distanceUnit()->asString(dbuToMeters(y), 1));
+ 
++  // The pins of a dont_touch instance cannot be moved behind the buffer.
++  sta::PinSeq buffer_loads;
++  sta::PinSeq dont_touch_loads;
++  for (const sta::Pin* load_pin : load_pins) {
++    if (resizer_->dontTouch(network_->instance(load_pin))) {
++      dont_touch_loads.push_back(load_pin);
++    } else {
++      buffer_loads.push_back(load_pin);
++    }
++  }
++  if (buffer_loads.empty()) {
++    return false;
++  }
++
+   // Insert buffer
+   odb::Point loc(x, y);
+   sta::Instance* buffer = resizer_->insertBufferBeforeLoads(
+-      nullptr, &load_pins, buffer_cell, &loc, reason);
++      nullptr, &buffer_loads, buffer_cell, &loc, reason);
+   if (!buffer) {
+     return false;
+   }
+@@ -2754,6 +2803,15 @@ bool RepairDesign::makeRepeater(
+   repeater_fanout = resizer_->portFanoutLoad(buffer_input_port);
+   repeater_max_slew = bufferInputMaxSlew(buffer_cell, corner_);
+ 
++  // The dont_touch loads are still driven from upstream of the buffer.
++  for (const sta::Pin* load_pin : dont_touch_loads) {
++    load_pins.push_back(load_pin);
++    if (sta::LibertyPort* port = network_->libertyPort(load_pin)) {
++      repeater_cap += resizer_->portCapacitance(port, corner_);
++      repeater_fanout += resizer_->portFanoutLoad(port);
++    }
++  }
++
+   return true;
+ }
+ 
+diff --git a/openroad/rsz/src/RepairDesign.hh b/openroad/rsz/src/RepairDesign.hh
+index a38f6f333..f65820f06 100644
+--- a/openroad/rsz/src/RepairDesign.hh
++++ b/openroad/rsz/src/RepairDesign.hh
+@@ -205,7 +205,9 @@ class RepairDesign : sta::dbStaState
+                       const sta::MinMax* min_max);
+   LoadRegion findLoadRegions(const sta::Net* net,
+                              const sta::Pin* drvr_pin,
+-                             int max_fanout);
++                             int max_fanout,
++                             // Return value.
++                             int& dont_touch_loads);
+   void subdivideRegion(LoadRegion& region, int max_fanout);
+   void makeRegionRepeaters(LoadRegion& region,
+                            int max_fanout,
+@@ -223,6 +225,7 @@ class RepairDesign : sta::dbStaState
+                           bool check_cap,
+                           int max_length,
+                           bool resize_drvr);
++  void warnDontTouchLoad(const sta::Instance* inst, const sta::Net* net);
+   sta::PinSeq findLoads(const sta::Pin* drvr_pin);
+   odb::Rect findBbox(sta::PinSeq& pins);
+   odb::Point findClosedPinLoc(const sta::Pin* drvr_pin, sta::PinSeq& pins);
+diff --git a/openroad/rsz/src/move/SplitLoadGenerator.cc b/openroad/rsz/src/move/SplitLoadGenerator.cc
+index 4f2255f86..08fbabfcf 100644
+--- a/openroad/rsz/src/move/SplitLoadGenerator.cc
++++ b/openroad/rsz/src/move/SplitLoadGenerator.cc
+@@ -117,7 +117,8 @@ std::unique_ptr<sta::PinSet> chooseSplitLoads(
+   const int split_index = fanout_slacks.size() / 2;
+   for (int i = 0; i < split_index; ++i) {
+     sta::Pin* split_pin = fanout_slacks[i].first->pin();
+-    if (!resizer.network()->isTopLevelPort(split_pin)) {
++    if (!resizer.network()->isTopLevelPort(split_pin)
++        && !resizer.dontTouch(split_pin)) {
+       load_pins->insert(split_pin);
+     }
+   }
+diff --git a/openroad/rsz/src/move/SplitLoadMtGenerator.cc b/openroad/rsz/src/move/SplitLoadMtGenerator.cc
+index 8f205fc97..a28820aac 100644
+--- a/openroad/rsz/src/move/SplitLoadMtGenerator.cc
++++ b/openroad/rsz/src/move/SplitLoadMtGenerator.cc
+@@ -172,7 +172,8 @@ std::vector<FanoutSlack> collectRankedFanoutSlacks(Resizer& resizer,
+   return fanout_slacks;
+ }
+ 
+-// The less critical half of the loads, without top-level ports.
++// The less critical half of the loads, without top-level ports and
++// dont_touch loads.
+ sta::PinSeq chooseSplitLoads(Resizer& resizer,
+                              const std::vector<FanoutSlack>& fanout_slacks)
+ {
+@@ -180,7 +181,8 @@ sta::PinSeq chooseSplitLoads(Resizer& resizer,
+   const size_t split_index = fanout_slacks.size() / 2;
+   for (size_t i = 0; i < split_index; ++i) {
+     const sta::Pin* split_pin = fanout_slacks[i].first->pin();
+-    if (!resizer.network()->isTopLevelPort(split_pin)) {
++    if (!resizer.network()->isTopLevelPort(split_pin)
++        && !resizer.dontTouch(split_pin)) {
+       load_pins.push_back(split_pin);
+     }
+   }
+diff --git a/openroad/rsz/test/BUILD b/openroad/rsz/test/BUILD
+index 0a910c8e3..b7b2b51bf 100644
+--- a/openroad/rsz/test/BUILD
++++ b/openroad/rsz/test/BUILD
+@@ -379,7 +379,9 @@ TESTS = [
+ 
+ PASSFAIL_TESTS = [
+     "remove_buffers_nomatch",
++    "repair_design_dont_touch_loads",
+     "repair_setup_clone_dont_touch_input",
++    "repair_setup_split_load_dont_touch",
+     "repair_setup_capture_vt_parallel_eval",
+     "repair_setup_crit_vt_capture",
+     "repair_slew_clk_data_path_vt",
+@@ -404,7 +406,9 @@ ALL_TESTS = TESTS + PASSFAIL_TESTS
+ 
+ # PASSFAIL tests that assert their own results and have no .ok to diff.
+ SELF_CHECKING_TESTS = [
++    "repair_design_dont_touch_loads",
+     "repair_setup_clone_dont_touch_input",
++    "repair_setup_split_load_dont_touch",
+     "repair_design_fixed_driver",
+     "repair_design_polygon_core",
+     "repair_design_polygon_core_narrow",
+diff --git a/openroad/rsz/test/repair_design_dont_touch_loads.tcl b/openroad/rsz/test/repair_design_dont_touch_loads.tcl
+new file mode 100644
+index 000000000..5e02ad9fc
+--- /dev/null
++++ b/openroad/rsz/test/repair_design_dont_touch_loads.tcl
+@@ -0,0 +1,60 @@
++# repair_design has to buffer a net with max fanout and max slew violations
++# around its dont_touch loads (RSZ-3006).
++source "helpers.tcl"
++source "hi_fanout.tcl"
++
++set def_filename [make_result_file "repair_design_dont_touch_loads.def"]
++write_hi_fanout_def $def_filename 35
++
++read_liberty Nangate45/Nangate45_typ.lib
++read_lef Nangate45/Nangate45.lef
++read_def $def_filename
++create_clock -period 10 clk1
++
++source Nangate45/Nangate45.rc
++set_wire_rc -layer metal1
++estimate_parasitics -placement
++
++# The number of instance inputs that a net drives.
++proc fanout { net } {
++  set count 0
++  foreach iterm [$net getITerms] {
++    if { [$iterm isInputSignal] } {
++      incr count
++    }
++  }
++  return $count
++}
++
++set drvr_net [[[[ord::get_db_block] findInst drvr] findITerm Q] getNet]
++set block [ord::get_db_block]
++set dont_touch {load0 load7 load20}
++set_dont_touch $dont_touch
++
++proc check_loads { drvr_net dont_touch } {
++  set moved 0
++  foreach load $dont_touch {
++    set iterm [[[ord::get_db_block] findInst $load] findITerm D]
++    if { [$iterm getNet] != $drvr_net } {
++      incr moved
++    }
++  }
++  check "dont_touch loads moved" { set moved } 0
++}
++
++# Max slew
++set_max_transition 0.05 [current_design]
++set insts [llength [$block getInsts]]
++repair_design
++check "max slew adds buffers" { expr [llength [$block getInsts]] > $insts } 1
++check_loads $drvr_net $dont_touch
++
++# Max fanout
++set_max_fanout 5 [current_design]
++set insts [llength [$block getInsts]]
++repair_design
++check "max fanout adds buffers" { expr [llength [$block getInsts]] > $insts } 1
++check "driver fanout within the limit" { expr [fanout $drvr_net] <= 5 } 1
++check_loads $drvr_net $dont_touch
++
++exit_summary
+diff --git a/openroad/rsz/test/repair_setup_split_load_dont_touch.tcl b/openroad/rsz/test/repair_setup_split_load_dont_touch.tcl
+new file mode 100644
+index 000000000..5885505a6
+--- /dev/null
++++ b/openroad/rsz/test/repair_setup_split_load_dont_touch.tcl
+@@ -0,0 +1,40 @@
++# SplitLoadMove has to leave dont_touch loads on the net of the driver
++# (RSZ-3006).
++source "helpers.tcl"
++source "hi_fanout.tcl"
++
++set def_filename [make_result_file "repair_setup_split_load_dont_touch.def"]
++write_hi_fanout_def $def_filename 40
++
++read_liberty Nangate45/Nangate45_typ.lib
++read_lef Nangate45/Nangate45.lef
++read_def $def_filename
++create_clock -period 0.1 clk1
++set_driving_cell -lib_cell BUF_X1 [all_inputs]
++set_max_fanout 200 [current_design]
++
++source Nangate45/Nangate45.vars
++source Nangate45/Nangate45.rc
++set_wire_rc -signal -layer $wire_rc_layer
++set_wire_rc -clock -layer $wire_rc_layer_clk
++set_dont_use $dont_use
++estimate_parasitics -placement
++
++set drvr_net [[[[ord::get_db_block] findInst drvr] findITerm Q] getNet]
++set dont_touch {load0 load1 load2 load3}
++set_dont_touch $dont_touch
++
++set insts [llength [[ord::get_db_block] getInsts]]
++repair_timing -setup -sequence "split" -skip_last_gasp -repair_tns 100
++
++set block [ord::get_db_block]
++set moved 0
++foreach load $dont_touch {
++  if { [[[$block findInst $load] findITerm D] getNet] != $drvr_net } {
++    incr moved
++  }
++}
++check "dont_touch loads moved" { set moved } 0
++check "loads split" { expr [llength [$block getInsts]] > $insts } 1
++
++exit_summary

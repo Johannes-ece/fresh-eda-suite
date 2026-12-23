@@ -1,0 +1,811 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 11:48:01 +0000
+Subject: [PATCH] sta: break timing loops at disabled edges
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+Levelization broke a loop at whatever edge it met, also when the loop
+was already open because set_disable_timing or a constant disables one
+of its edges, so a live edge was disabled and paths through it were
+lost. Loops are now broken at such dead edges where they have one, and
+levels are found again when constants change. Drivers whose fanin edges
+are all disabled get their slews again.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/sta/dcalc/GraphDelayCalc.cc b/openroad/sta/dcalc/GraphDelayCalc.cc
+index 805c70d..65a0142 100644
+--- a/openroad/sta/dcalc/GraphDelayCalc.cc
++++ b/openroad/sta/dcalc/GraphDelayCalc.cc
+@@ -356,6 +356,7 @@ GraphDelayCalc::findDelays(Level level)
+   if (!delays_seeded_) {
+     iter_->clear();
+     seedRootSlews();
++    seedUnsearchedDrvrs();
+     delays_seeded_ = true;
+   }
+   else
+@@ -394,6 +395,39 @@ GraphDelayCalc::seedRootSlews()
+     seedRootSlew(vertex, arc_delay_calc_);
+ }
+ 
++// Drivers with fanin edges that are all disabled are not roots and are not
++// found by the search, so they would keep the slews from before the edges
++// were disabled.
++void
++GraphDelayCalc::seedUnsearchedDrvrs()
++{
++  VertexIterator vertex_iter(graph_);
++  while (vertex_iter.hasNext()) {
++    Vertex *vertex = vertex_iter.next();
++    if (vertex->isDriver(network_)
++        && !vertex->isRoot()
++        && network_->isLeaf(vertex->pin())
++        && !hasSearchedFanin(vertex))
++      iter_->enqueue(vertex);
++  }
++}
++
++bool
++GraphDelayCalc::hasSearchedFanin(Vertex *vertex)
++{
++  VertexInEdgeIterator edge_iter(vertex, graph_);
++  while (edge_iter.hasNext()) {
++    Edge *edge = edge_iter.next();
++    const Vertex *from_vertex = edge->from(graph_);
++    for (const Mode *mode : modes_) {
++      if (search_non_latch_pred_->searchFrom(from_vertex, mode)
++          && search_non_latch_pred_->searchThru(edge, mode))
++        return true;
++    }
++  }
++  return false;
++}
++
+ void
+ GraphDelayCalc::seedRootSlew(Vertex *vertex,
+                              ArcDelayCalc *arc_delay_calc)
+diff --git a/openroad/sta/include/sta/GraphDelayCalc.hh b/openroad/sta/include/sta/GraphDelayCalc.hh
+index aa907fd..6726de5 100644
+--- a/openroad/sta/include/sta/GraphDelayCalc.hh
++++ b/openroad/sta/include/sta/GraphDelayCalc.hh
+@@ -151,6 +151,8 @@ protected:
+   void seedRootSlew(Vertex *vertex,
+                     ArcDelayCalc *arc_delay_calc);
+   void seedRootSlews();
++  void seedUnsearchedDrvrs();
++  bool hasSearchedFanin(Vertex *vertex);
+   void seedDrvrSlew(Vertex *vertex,
+                     ArcDelayCalc *arc_delay_calc);
+   void seedNoDrvrSlew(Vertex *drvr_vertex,
+diff --git a/openroad/sta/search/Levelize.cc b/openroad/sta/search/Levelize.cc
+index 61caf2a..bb2c13b 100644
+--- a/openroad/sta/search/Levelize.cc
++++ b/openroad/sta/search/Levelize.cc
+@@ -39,6 +39,8 @@
+ #include "PortDirection.hh"
+ #include "Report.hh"
+ #include "Sdc.hh"
++#include "SearchPred.hh"
++#include "Sim.hh"
+ #include "Stats.hh"
+ #include "TimingRole.hh"
+ #include "Variables.hh"
+@@ -89,6 +91,7 @@ Levelize::clearLoopEdges()
+   for (Edge *edge : disabled_loop_edges_)
+     edge->setIsDisabledLoop(false);
+   disabled_loop_edges_.clear();
++  dead_loop_edges_.clear();
+ 
+   for (auto loop : loops_)
+     delete loop;
+@@ -242,6 +245,9 @@ Levelize::findBackEdges()
+     vertex->setLevel(-1);
+   }
+ 
++  // Break the loops that paths can go through before the loops that are
++  // already open because one of their edges is disabled by the constraints.
++  findDeadEdges();
+   EdgeSeq path;
+   FindBackEdgesStack stack;
+   VertexSeq roots = sortedRootsWithFanout();
+@@ -253,16 +259,238 @@ Levelize::findBackEdges()
+ 
+   findBackEdges(path, stack);
+   findCycleBackEdges();
++  if (!dead_edges_.empty())
++    findDeadBackEdges();
++  dead_edges_.clear();
+   stats.report("Levelize find back edges");
+ }
+ 
++// Disabled by set_disable_timing, constants or conditions in all modes.
++// Arrival, required and delay searches do not go through dead edges.
++bool
++Levelize::isDeadEdge(Edge *edge) const
++{
++  const SearchPred0 pred(this);
++  const Vertex *from_vertex = edge->from(graph_);
++  const Vertex *to_vertex = edge->to(graph_);
++  for (const Mode *mode : modes_) {
++    if (pred.searchFrom(from_vertex, mode)
++        && pred.searchThru(edge, mode)
++        && pred.searchTo(to_vertex, mode))
++      return false;
++  }
++  return !modes_.empty();
++}
++
++// Disabled by set_disable_timing in all modes. Unlike the other dead edges
++// clock network searches do not go through these.
++bool
++Levelize::isDisabledConstraint(Edge *edge) const
++{
++  const Pin *from_pin = edge->from(graph_)->pin();
++  for (const Mode *mode : modes_) {
++    const Sdc *sdc = mode->sdc();
++    if (!(sdc->isDisabledConstraint(from_pin)
++          || sdc->isDisabledConstraint(edge)))
++      return false;
++  }
++  return !modes_.empty();
++}
++
++void
++Levelize::findDeadEdges()
++{
++  dead_edges_.clear();
++  for (Mode *mode : modes_)
++    mode->sim()->ensureConstantsPropagated();
++  VertexIterator vertex_iter(graph_);
++  while (vertex_iter.hasNext()) {
++    Vertex *vertex = vertex_iter.next();
++    VertexOutEdgeIterator edge_iter(vertex, graph_);
++    while (edge_iter.hasNext()) {
++      Edge *edge = edge_iter.next();
++      if (searchThru(edge) && isDeadEdge(edge))
++        dead_edges_.insert(edge);
++    }
++  }
++}
++
++bool
++Levelize::searchThruLive(Edge *edge)
++{
++  return searchThru(edge) && !dead_edges_.contains(edge);
++}
++
++// The live edges do not form loops any more, so every loop that is left goes
++// through a dead edge. Break it there because no path is lost.
++void
++Levelize::findDeadBackEdges()
++{
++  // Topological order of the vertices thru live edges.
++  std::unordered_map<Vertex*, int> in_degree;
++  VertexSeq order;
++  VertexIterator vertex_iter1(graph_);
++  while (vertex_iter1.hasNext()) {
++    Vertex *vertex = vertex_iter1.next();
++    int degree = 0;
++    VertexInEdgeIterator edge_iter(vertex, graph_);
++    while (edge_iter.hasNext()) {
++      if (searchThruLive(edge_iter.next()))
++        degree++;
++    }
++    in_degree[vertex] = degree;
++    if (degree == 0)
++      order.push_back(vertex);
++  }
++  std::unordered_map<Vertex*, size_t> rank;
++  for (size_t i = 0; i < order.size(); i++) {
++    Vertex *vertex = order[i];
++    rank[vertex] = i;
++    VertexOutEdgeIterator edge_iter(vertex, graph_);
++    while (edge_iter.hasNext()) {
++      Edge *edge = edge_iter.next();
++      if (searchThruLive(edge)) {
++        Vertex *to_vertex = edge->to(graph_);
++        if (--in_degree[to_vertex] == 0)
++          order.push_back(to_vertex);
++      }
++    }
++  }
++
++  // Dead edges that go back in this order can close a loop.
++  // Prefer edges that clock network searches do not go through either.
++  EdgeSeq constraint_edges;
++  EdgeSeq other_edges;
++  for (Vertex *vertex : order) {
++    VertexOutEdgeIterator edge_iter(vertex, graph_);
++    while (edge_iter.hasNext()) {
++      Edge *edge = edge_iter.next();
++      if (dead_edges_.contains(edge)
++          && rank[edge->to(graph_)] <= rank[vertex]) {
++        if (isDisabledConstraint(edge))
++          constraint_edges.push_back(edge);
++        else
++          other_edges.push_back(edge);
++      }
++    }
++  }
++  disableDeadLoopEdges(constraint_edges);
++  disableDeadLoopEdges(other_edges);
++}
++
++// Disable the edges that are part of a loop.
++void
++Levelize::disableDeadLoopEdges(const EdgeSeq &edges)
++{
++  if (!edges.empty()) {
++    std::unordered_map<Vertex*, int> components = findComponents();
++    for (Edge *edge : edges) {
++      Vertex *from_vertex = edge->from(graph_);
++      Vertex *to_vertex = edge->to(graph_);
++      if (components[from_vertex] == components[to_vertex]) {
++        debugPrint(debug_, "levelize", 2, "Dead loop edge {} ({})",
++                   edge->to_string(this), edge->role()->to_string());
++        disabled_loop_edges_.insert(edge);
++        dead_loop_edges_.insert(edge);
++        edge->setIsDisabledLoop(true);
++        loopEdgeChanged(edge);
++      }
++    }
++    for (Edge *edge : dead_loop_edges_) {
++      Vertex *to_vertex = edge->to(graph_);
++      if (isRoot(to_vertex))
++        roots_.insert(to_vertex);
++    }
++  }
++}
++
++// Strongly connected components (non-recursive Tarjan). Vertices are in the
++// same component if there is a loop that goes through both of them.
++std::unordered_map<Vertex*, int>
++Levelize::findComponents()
++{
++  struct Visit
++  {
++    Vertex *vertex;
++    VertexOutEdgeIterator edge_iter;
++  };
++  std::unordered_map<Vertex*, int> components;
++  std::unordered_map<Vertex*, int> index;
++  std::unordered_map<Vertex*, int> low;
++  std::vector<Visit> stack;
++  VertexSeq component;
++  int next_index = 0;
++  int next_component = 0;
++  auto enter = [&] (Vertex *vertex) {
++    index[vertex] = low[vertex] = next_index++;
++    component.push_back(vertex);
++    stack.push_back({vertex, VertexOutEdgeIterator(vertex, graph_)});
++  };
++  VertexIterator vertex_iter(graph_);
++  while (vertex_iter.hasNext()) {
++    Vertex *start = vertex_iter.next();
++    if (index.contains(start))
++      continue;
++    enter(start);
++    while (!stack.empty()) {
++      Vertex *vertex = stack.back().vertex;
++      if (stack.back().edge_iter.hasNext()) {
++        Edge *edge = stack.back().edge_iter.next();
++        if (searchThru(edge)) {
++          Vertex *to_vertex = edge->to(graph_);
++          if (!index.contains(to_vertex))
++            enter(to_vertex);
++          else if (!components.contains(to_vertex))
++            low[vertex] = std::min(low[vertex], index[to_vertex]);
++        }
++      }
++      else {
++        stack.pop_back();
++        if (!stack.empty()) {
++          Vertex *from_vertex = stack.back().vertex;
++          low[from_vertex] = std::min(low[from_vertex], low[vertex]);
++        }
++        if (low[vertex] == index[vertex]) {
++          Vertex *member;
++          do {
++            member = component.back();
++            component.pop_back();
++            components[member] = next_component;
++          } while (member != vertex);
++          next_component++;
++        }
++      }
++    }
++  }
++  return components;
++}
++
+ VertexSeq
+ Levelize::sortedRootsWithFanout()
+ {
+   VertexSeq roots;
+-  for (Vertex *root : roots_) {
+-    if (hasFanout(root))
+-      roots.push_back(root);
++  if (dead_edges_.empty()) {
++    for (Vertex *root : roots_) {
++      if (hasFanout(root))
++        roots.push_back(root);
++    }
++  }
++  else {
++    // Vertices without live fanin edges.
++    VertexIterator vertex_iter(graph_);
++    while (vertex_iter.hasNext()) {
++      Vertex *vertex = vertex_iter.next();
++      bool is_root = true;
++      VertexInEdgeIterator in_edge_iter(vertex, graph_);
++      while (is_root && in_edge_iter.hasNext())
++        is_root = !searchThruLive(in_edge_iter.next());
++      bool has_fanout = false;
++      VertexOutEdgeIterator out_edge_iter(vertex, graph_);
++      while (is_root && !has_fanout && out_edge_iter.hasNext())
++        has_fanout = searchThruLive(out_edge_iter.next());
++      if (is_root && has_fanout)
++        roots.push_back(vertex);
++    }
+   }
+   // Sort the roots so that loop breaking is stable in regressions.
+   // Skip sorting if it will take a long time.
+@@ -281,7 +509,7 @@ Levelize::findBackEdges(EdgeSeq &path,
+     const auto &[vertex, edge_iter] = vertex_iter;
+     if (edge_iter->hasNext()) {
+       Edge *edge = edge_iter->next();
+-      if (searchThru(edge)) {
++      if (searchThruLive(edge)) {
+         Vertex *to_vertex = edge->to(graph_);
+         if (!to_vertex->visited()) {
+           to_vertex->setVisited(true);
+@@ -329,8 +557,12 @@ Levelize::findCycleBackEdges()
+       path_vertices.insert(vertex);
+       stack.emplace(vertex, new VertexOutEdgeIterator(vertex, graph_));
+       EdgeSet back_edges = findBackEdges(path, stack);
+-      for (Edge *back_edge : back_edges)
+-        roots_.insert(back_edge->to(graph_));
++      for (Edge *back_edge : back_edges) {
++        Vertex *to_vertex = back_edge->to(graph_);
++        // Dead edges are searched for levels.
++        if (dead_edges_.empty() || isRoot(to_vertex))
++          roots_.insert(to_vertex);
++      }
+       back_edge_count += back_edges.size();
+     }
+   }
+@@ -444,6 +676,25 @@ Levelize::recordLoop(Edge *edge,
+   loopEdgeChanged(edge);
+ }
+ 
++// Start over if the new loop goes through a dead edge, because
++// it should be broken at the dead edge.
++void
++Levelize::recordLoopIncr(Edge *edge,
++                         EdgeSeq &path)
++{
++  Vertex *loop_vertex = edge->to(graph_);
++  bool dead = isDeadEdge(edge);
++  for (auto itr = path.rbegin(); !dead && itr != path.rend(); itr++) {
++    dead = isDeadEdge(*itr);
++    if ((*itr)->from(graph_) == loop_vertex)
++      break;
++  }
++  if (dead)
++    dead_loop_found_ = true;
++  else
++    recordLoop(edge, path);
++}
++
+ void
+ Levelize::loopEdgeChanged(Edge *edge)
+ {
+@@ -543,6 +794,15 @@ Levelize::invalid()
+   }
+ }
+ 
++// Constants change which edges are dead, so loops may have to be broken
++// somewhere else.
++void
++Levelize::constantsChanged()
++{
++  if (!disabled_loop_edges_.empty())
++    levels_valid_ = false;
++}
++
+ void
+ Levelize::deleteVertexBefore(Vertex *vertex)
+ {
+@@ -569,6 +829,7 @@ Levelize::deleteEdgeBefore(Edge *edge)
+   // Erase even if levels are already invalid so findLevels does not
+   // touch a deleted edge.
+   disabled_loop_edges_.erase(edge);
++  dead_loop_edges_.erase(edge);
+   if (levelized_ && loop_edges_.contains(edge)) {
+     debugPrint(debug_, "levelize", 2, "delete loop edge {}",
+                edge->to_string(this));
+@@ -579,6 +840,21 @@ Levelize::deleteEdgeBefore(Edge *edge)
+   }
+ }
+ 
++// Loops are broken at dead edges if they have one.
++bool
++Levelize::deadLoopEdgesChanged() const
++{
++  for (Edge *edge : dead_loop_edges_) {
++    if (!isDeadEdge(edge))
++      return true;
++  }
++  for (Edge *edge : loop_edges_) {
++    if (isDeadEdge(edge))
++      return true;
++  }
++  return false;
++}
++
+ // Incremental relevelization.
+ // Note that if vertices or edges are removed from the graph the
+ // downstream levels will NOT be reduced to the "correct" level (the
+@@ -592,6 +868,11 @@ Levelize::relevelize()
+ {
+   for (const Mode *mode : modes_)
+     mode->sdc()->ensureInputDelayRefPinEdges();
++  if (deadLoopEdgesChanged()) {
++    findLevels();
++    return;
++  }
++  dead_loop_found_ = false;
+   for (Vertex *vertex : relevelize_from_) {
+     debugPrint(debug_, "levelize", 2, "relevelize from {}",
+                vertex->to_string(this));
+@@ -601,6 +882,10 @@ Levelize::relevelize()
+     EdgeSeq path;
+     visit(vertex, nullptr, vertex->level(), 1, path_vertices, path);
+   }
++  if (dead_loop_found_) {
++    findLevels();
++    return;
++  }
+   levels_valid_ = true;
+   relevelize_from_.clear();
+ }
+@@ -626,7 +911,7 @@ Levelize::visit(Vertex *vertex,
+     if (searchThru(edge)) {
+       if (path_vertices.contains(to_vertex))
+         // Back edges form feedback loops.
+-        recordLoop(edge, path);
++        recordLoopIncr(edge, path);
+       else if (to_vertex->level() <= level)
+         visit(to_vertex, edge, level + level_space, level_space, path_vertices,
+               path);
+@@ -649,7 +934,9 @@ Levelize::visit(Vertex *vertex,
+ bool
+ Levelize::isDisabledLoop(Edge *edge) const
+ {
+-  return disabled_loop_edges_.contains(edge);
++  // Dead edges are disabled for another reason, so no path is lost.
++  return disabled_loop_edges_.contains(edge)
++    && !dead_loop_edges_.contains(edge);
+ }
+ 
+ void
+diff --git a/openroad/sta/search/Levelize.hh b/openroad/sta/search/Levelize.hh
+index 9ecebb9..4529e49 100644
+--- a/openroad/sta/search/Levelize.hh
++++ b/openroad/sta/search/Levelize.hh
+@@ -28,6 +28,9 @@
+ #include <utility>
+ #include <vector>
+ 
++#include <unordered_map>
++#include <unordered_set>
++
+ #include "Graph.hh"
+ #include "StaState.hh"
+ #include "sta/LevelizeObserver.hh"
+@@ -52,6 +55,8 @@ public:
+   bool levelized() { return levels_valid_; }
+   void ensureLevelized();
+   void invalid();
++  // Constant values changed.
++  void constantsChanged();
+   // Levels downstream from vertex are invalid.
+   void relevelizeFrom(Vertex *vertex);
+   void deleteVertexBefore(Vertex *vertex);
+@@ -88,6 +93,16 @@ protected:
+   EdgeSet findBackEdges(EdgeSeq &path,
+                         FindBackEdgesStack &stack);
+   void findCycleBackEdges();
++  bool isDeadEdge(Edge *edge) const;
++  bool isDisabledConstraint(Edge *edge) const;
++  bool deadLoopEdgesChanged() const;
++  void findDeadEdges();
++  bool searchThruLive(Edge *edge);
++  void findDeadBackEdges();
++  void disableDeadLoopEdges(const EdgeSeq &edges);
++  std::unordered_map<Vertex*, int> findComponents();
++  void recordLoopIncr(Edge *edge,
++                      EdgeSeq &path);
+   VertexSeq findUnvisitedVertices();
+   void relevelize();
+   void visit(Vertex *vertex,
+@@ -116,6 +131,11 @@ protected:
+   GraphLoopSeq loops_;
+   EdgeSet loop_edges_;
+   EdgeSet disabled_loop_edges_;
++  // Edges that no search goes through. Only used to find back edges.
++  std::unordered_set<Edge*> dead_edges_;
++  // Subset of disabled_loop_edges_ that are dead edges.
++  EdgeSet dead_loop_edges_;
++  bool dead_loop_found_{false};
+   LevelizeObserver *observer_{nullptr};
+ };
+ 
+diff --git a/openroad/sta/search/Sta.cc b/openroad/sta/search/Sta.cc
+index b6a0bf9..3e541eb 100644
+--- a/openroad/sta/search/Sta.cc
++++ b/openroad/sta/search/Sta.cc
+@@ -213,6 +213,7 @@ StaSimObserver::StaSimObserver(StaState *sta) :
+ void
+ StaSimObserver::valueChangeAfter(const Pin *pin)
+ {
++  levelize_->constantsChanged();
+   graph_delay_calc_->delayInvalid(pin);
+   // Loads too: the search does not go through a vertex that is constant.
+   graph_->verticesApply(pin, [this] (Vertex *vertex) {
+@@ -229,6 +230,7 @@ StaSimObserver::valueChangeAfter(const Pin *pin)
+ void
+ StaSimObserver::faninEdgesChangeAfter(const Pin *pin)
+ {
++  levelize_->constantsChanged();
+   Vertex *vertex = graph_->pinDrvrVertex(pin);
+   search_->arrivalInvalid(vertex);
+   search_->endpointInvalid(vertex);
+@@ -237,6 +239,7 @@ StaSimObserver::faninEdgesChangeAfter(const Pin *pin)
+ void
+ StaSimObserver::fanoutEdgesChangeAfter(const Pin *pin)
+ {
++  levelize_->constantsChanged();
+   Vertex *vertex = graph_->pinDrvrVertex(pin);
+   search_->requiredInvalid(vertex);
+   search_->endpointInvalid(vertex);
+@@ -676,6 +679,9 @@ Sta::makeMode(std::string_view mode_name)
+   modes_.push_back(mode);
+   mode->sim()->setMode(mode);
+   mode->sim()->setObserver(new StaSimObserver(this));
++  // Edges that are disabled in all other modes are not disabled in this one.
++  if (levelize_)
++    levelize_->invalid();
+   return mode;
+ }
+ 
+@@ -1749,6 +1755,7 @@ Sta::disable(Pin *pin,
+              Sdc *sdc)
+ {
+   sdc->disable(pin);
++  levelize_->invalid();
+   graph_delay_calc_->delayInvalid(pin);
+   search_->arrivalsInvalid();
+ }
+@@ -1758,6 +1765,7 @@ Sta::removeDisable(Pin *pin,
+                    Sdc *sdc)
+ {
+   sdc->removeDisable(pin);
++  levelize_->invalid();
+   disableAfter();
+   graph_delay_calc_->delayInvalid(pin);
+   search_->arrivalsInvalid();
+@@ -1770,6 +1778,7 @@ Sta::disable(Instance *inst,
+              Sdc *sdc)
+ {
+   sdc->disable(inst, from, to);
++  levelize_->invalid();
+   if (from) {
+     Pin *from_pin = network_->findPin(inst, from);
+     graph_delay_calc_->delayInvalid(from_pin);
+@@ -1796,6 +1805,7 @@ Sta::removeDisable(Instance *inst,
+                    Sdc *sdc)
+ {
+   sdc->removeDisable(inst, from, to);
++  levelize_->invalid();
+   if (from) {
+     Pin *from_pin = network_->findPin(inst, from);
+     graph_delay_calc_->delayInvalid(from_pin);
+@@ -1902,6 +1912,8 @@ Sta::removeDisable(TimingArcSet *arc_set,
+ void
+ Sta::disableAfter()
+ {
++  // Loops are broken at disabled edges.
++  levelize_->invalid();
+   delaysInvalid();
+ }
+ 
+@@ -2123,6 +2135,7 @@ Sta::setLogicValue(Pin *pin,
+ {
+   mode->sdc()->setLogicValue(pin, value);
+   mode->sim()->constantsInvalid();
++  levelize_->invalid();
+   // Constants disable edges which isolate downstream vertices of the
+   // graph from the delay calculator's BFS search.  This means that
+   // simply invaldating the delays downstream from the constant pin
+@@ -2141,6 +2154,7 @@ Sta::setCaseAnalysis(Pin *pin,
+   // Levelization respects constant disabled edges.
+   mode->sdc()->setCaseAnalysis(pin, value);
+   mode->sim()->constantsInvalid();
++  levelize_->invalid();
+   // Constants disable edges which isolate downstream vertices of the
+   // graph from the delay calculator's BFS search.  This means that
+   // simply invaldating the delays downstream from the constant pin
+@@ -2156,6 +2170,7 @@ Sta::removeCaseAnalysis(Pin *pin,
+ {
+   mode->sdc()->removeCaseAnalysis(pin);
+   mode->sim()->constantsInvalid();
++  levelize_->invalid();
+   // Constants disable edges which isolate downstream vertices of the
+   // graph from the delay calculator's BFS search.  This means that
+   // simply invaldating the delays downstream from the constant pin
+@@ -2648,6 +2663,7 @@ Sta::setCondDefaultArcsEnabled(bool enabled)
+ {
+   if (variables_->condDefaultArcsEnabled() != enabled) {
+     delaysInvalid();
++    levelize_->invalid();
+     variables_->setCondDefaultArcsEnabled(enabled);
+   }
+ }
+@@ -4012,6 +4028,9 @@ void
+ Sta::ensureLevelized()
+ {
+   ensureGraph();
++  // Loops are broken at edges that constants disable.
++  for (Mode *mode : modes_)
++    mode->sim()->ensureConstantsPropagated();
+   levelize_->ensureLevelized();
+ }
+ 
+@@ -5241,6 +5260,7 @@ Sta::constraintsMoved()
+     mode->sim()->constantsInvalid();
+     mode->clkNetwork()->clkPinsInvalid();
+   }
++  levelize_->invalid();
+   update_genclks_ = true;
+   delaysInvalid();
+   search_->arrivalsInvalid();
+@@ -5930,8 +5950,10 @@ Sta::deletePinConstraintsBefore(const Pin *pin)
+     mode->clkNetwork()->deletePinBefore(pin);
+   }
+   // Constants disable edges, so invalidate all delays as in removeCaseAnalysis.
+-  if (constant_deleted)
++  if (constant_deleted) {
++    levelize_->invalid();
+     delaysInvalid();
++  }
+   power_->deletePinBefore(pin);
+   // Tags on pins downstream from input delays reference the input delay,
+   // and tags reference exceptions.
+diff --git a/openroad/sta/search/test/search_levelize_loop_dead_edge.ok b/openroad/sta/search/test/search_levelize_loop_dead_edge.ok
+new file mode 100644
+index 0000000..6ff1711
+--- /dev/null
++++ b/openroad/sta/search/test/search_levelize_loop_dead_edge.ok
+@@ -0,0 +1,43 @@
++--- loop
++in1 -> out1 path
++in1 -> out2 path
++in1 -> out3 no path
++in2 -> out1 no path
++in2 -> out2 path
++in2 -> out3 no path
++--- u1 A2 -> ZN disabled
++in1 -> out1 path
++in1 -> out2 path
++in1 -> out3 path
++in2 -> out1 no path
++in2 -> out2 path
++in2 -> out3 path
++u1 A2 ZN constraint
++--- u1 A2 -> ZN enabled
++in1 -> out1 path
++in1 -> out2 path
++in1 -> out3 no path
++in2 -> out1 no path
++in2 -> out2 path
++in2 -> out3 no path
++--- sel 0
++in1 -> out1 path
++in1 -> out2 path
++in1 -> out3 no path
++in2 -> out1 no path
++in2 -> out2 path
++in2 -> out3 no path
++--- sel 1
++in1 -> out1 path
++in1 -> out2 no path
++in1 -> out3 no path
++in2 -> out1 path
++in2 -> out2 path
++in2 -> out3 path
++--- no case analysis
++in1 -> out1 path
++in1 -> out2 path
++in1 -> out3 no path
++in2 -> out1 no path
++in2 -> out2 path
++in2 -> out3 no path
+diff --git a/openroad/sta/search/test/search_levelize_loop_dead_edge.tcl b/openroad/sta/search/test/search_levelize_loop_dead_edge.tcl
+new file mode 100644
+index 0000000..7cd3eb8
+--- /dev/null
++++ b/openroad/sta/search/test/search_levelize_loop_dead_edge.tcl
+@@ -0,0 +1,40 @@
++# Loops that set_disable_timing or constants open do not disable another edge.
++read_liberty ../../test/nangate45/Nangate45_typ.lib
++read_verilog search_levelize_loop_dead_edge.v
++link_design top
++set_max_delay 1 -from [all_inputs] -to [all_outputs]
++
++proc report_path { from to } {
++  set ends [find_timing_paths -from $from -to $to]
++  puts "$from -> $to [expr { [llength $ends] == 0 ? "no path" : "path" }]"
++}
++
++proc report_paths { when } {
++  puts "--- $when"
++  foreach from {in1 in2} {
++    foreach to {out1 out2 out3} {
++      report_path $from $to
++    }
++  }
++}
++
++# One edge of the loop has to be disabled.
++report_paths "loop"
++
++# The disabled edge opens the loop, so no other edge is disabled.
++set_disable_timing -from A2 -to ZN u1
++report_paths "u1 A2 -> ZN disabled"
++report_disabled_edges
++
++unset_disable_timing -from A2 -to ZN u1
++report_paths "u1 A2 -> ZN enabled"
++
++# The constant opens the loop.
++set_case_analysis 0 sel
++report_paths "sel 0"
++
++set_case_analysis 1 sel
++report_paths "sel 1"
++
++unset_case_analysis sel
++report_paths "no case analysis"
+diff --git a/openroad/sta/search/test/search_levelize_loop_dead_edge.v b/openroad/sta/search/test/search_levelize_loop_dead_edge.v
+new file mode 100644
+index 0000000..1976be8
+--- /dev/null
++++ b/openroad/sta/search/test/search_levelize_loop_dead_edge.v
+@@ -0,0 +1,13 @@
++module top (in1, in2, sel, out1, out2, out3);
++  input in1, in2, sel;
++  output out1, out2, out3;
++  wire n1, n2, n3, n4;
++  // Loop u1 -> u2 -> u3 -> u4 -> u1.
++  OR2_X1 u1 (.A1(in1), .A2(n4), .ZN(n1));
++  BUF_X1 u2 (.A(n1), .Z(n2));
++  AND2_X1 u3 (.A1(n2), .A2(in2), .ZN(n3));
++  AND2_X1 u4 (.A1(n3), .A2(sel), .ZN(n4));
++  BUF_X1 u5 (.A(n2), .Z(out1));
++  BUF_X1 u6 (.A(n3), .Z(out2));
++  BUF_X1 u7 (.A(n4), .Z(out3));
++endmodule
+diff --git a/openroad/sta/search/test/CMakeLists.txt b/openroad/sta/search/test/CMakeLists.txt
+--- a/openroad/sta/search/test/CMakeLists.txt
++++ b/openroad/sta/search/test/CMakeLists.txt
+@@ -35,6 +35,7 @@
+     json_unconstrained
+     latch
+     latch_timing
++    levelize_loop_dead_edge
+     levelize_loop_disabled
+     levelize_sim
+     limit_violations

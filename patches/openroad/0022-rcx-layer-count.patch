@@ -1,0 +1,45 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:07:14 +0000
+Subject: [PATCH] rcx: index the RC tables with the layer count of the model
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The over/under tables of an extraction model are laid out for the
+model's own layer count. Looking them up with the design's layer count
+picks wrong entries when the two differ.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+--- a/openroad/rcx/src/extRCmodel.cpp
++++ b/openroad/rcx/src/extRCmodel.cpp
+@@ -2007,7 +2007,7 @@
+ {
+   uint32_t maxCnt = _currentModel->getMaxCnt(_met);
+   int n = extRCModel::getMetIndexOverUnder(
+-      _met, _underMet, _overMet, _layerCnt, maxCnt);
++      _met, _underMet, _overMet, _currentModel->getLayerCnt(), maxCnt);
+ 
+   if (n < 0 || rcModel == nullptr || rcModel->_capOverUnder[_met] == nullptr) {
+     return nullptr;
+@@ -2022,7 +2022,7 @@
+ {
+   uint32_t maxCnt = _currentModel->getMaxCnt(_met);
+   int n = extRCModel::getMetIndexOverUnder(
+-      _met, _underMet, _overMet, _layerCnt, maxCnt);
++      _met, _underMet, _overMet, _currentModel->getLayerCnt(), maxCnt);
+ 
+   extDistRC* rc = nullptr;
+   if (n < 0) {
+
+--- a/openroad/rcx/src/extmeasure_dist.cpp
++++ b/openroad/rcx/src/extmeasure_dist.cpp
+@@ -397,7 +397,7 @@
+ {
+   uint32_t maxCnt = _currentModel->getMaxCnt(met);
+   int n = extMeasureRC::getMetIndexOverUnder(
+-      met, underMet, overMet, _layerCnt, maxCnt);
++      met, underMet, overMet, _currentModel->getLayerCnt(), maxCnt);
+ 
+   extDistRC* rc = nullptr;
+   if (n < 0) {

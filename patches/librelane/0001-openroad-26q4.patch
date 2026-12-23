@@ -1,0 +1,439 @@
+diff --git a/librelane/scripts/openroad/common/io.tcl b/librelane/scripts/openroad/common/io.tcl
+index bc47609..2583f4f 100644
+--- a/librelane/scripts/openroad/common/io.tcl
++++ b/librelane/scripts/openroad/common/io.tcl
+@@ -17,6 +17,7 @@
+ # limitations under the License.
+ source $::env(_TCL_ENV_IN)
+ source $::env(SCRIPTS_DIR)/openroad/common/set_global_connections.tcl
++source $::env(SCRIPTS_DIR)/openroad/common/or26q4.tcl
+ 
+ namespace eval lln {
+     proc scene_name {scene} {
+@@ -25,8 +26,16 @@ namespace eval lln {
+         }
+         return $scene
+     }
++    # or26q4: the stand-alone sta of the flow is OpenSTA 2 (2.7.0), which has corners, not
++    # scenes; the OpenSTA 2 branches are those of LibreLane 3.1.0.dev4.
+     proc get_corner_names {} {
+         set result [list]
++        if {[string length [namespace which sta::scenes]] == 0} {
++            foreach corner [sta::corners] {
++                lappend result [$corner name]
++            }
++            return $result
++        }
+         foreach scene [sta::scenes] {
+             lappend result [scene_name $scene]
+         }
+@@ -35,6 +44,12 @@ namespace eval lln {
+ 
+     proc get_corner_dict {} {
+         set result [dict create]
++        if {[string length [namespace which sta::scenes]] == 0} {
++            foreach corner [sta::corners] {
++                dict set result [$corner name] $corner
++            }
++            return $result
++        }
+         foreach scene [sta::scenes] {
+             set name [scene_name $scene]
+             dict set result $name $scene
+@@ -43,6 +58,10 @@ namespace eval lln {
+     }
+ 
+     proc set_sta_cmd_corner {corner_name} {
++        if {[string length [namespace which sta::set_scene]] == 0} {
++            sta::set_cmd_corner [sta::find_corner $corner_name]
++            return
++        }
+         sta::set_scene $corner_name
+     }
+ };
+diff --git a/librelane/scripts/openroad/common/or26q4.tcl b/librelane/scripts/openroad/common/or26q4.tcl
+new file mode 100644
+index 0000000..3a732b5
+--- /dev/null
++++ b/librelane/scripts/openroad/common/or26q4.tcl
+@@ -0,0 +1,300 @@
++# Lets the scripts of LibreLane 3.1.0.dev4 run on OpenROAD 26Q4 / OpenSTA 3 with the behaviour they had on OpenROAD
++# dcf36133 / OpenSTA 857316ff. Sourced by common/io.tcl. Does nothing when the tool has no define_scene (OpenSTA 2), so the same
++# LibreLane tree works with the old tool (rollback: point LibreLane at the old binary).
++#
++# Two kinds of entries:
++#   [name]     commands or options that are gone: translated, unknown input is an error, nothing is skipped
++#   [default]  commands whose default changed: the old value is passed explicitly and printed
++
++if { [namespace exists ::ord] && [llength [info commands ::define_scene]] && ![namespace exists ::or26q4] } {
++    if { [llength [info commands ::define_corners]] } {
++        error "or26q4: define_corners exists on an OpenSTA 3: another compatibility layer is loaded, use only one"
++    }
++    namespace eval ::or26q4 {
++        variable names {}
++        variable libs
++        array set libs {}
++        variable read_files
++        array set read_files {}
++        variable defined 0
++        variable fanout_off 1000000000 ;# exact in single precision, so write_sdc prints these digits
++    }
++
++    proc ::or26q4::say {text} {
++        puts "\[INFO\] or26q4: $text"
++    }
++
++    # ---- [name] corners -> scenes -----------------------------------------------------------------------------------
++    # OpenSTA 3 defines a scene together with its libraries. The scripts name the corners first and read the libraries
++    # afterwards, so the scenes are defined at the first command that needs them.
++    proc ::define_corners {args} {
++        if { $::or26q4::defined } {
++            error "define_corners: the scenes are already defined"
++        }
++        set ::or26q4::names $args
++        foreach name $args {
++            set ::or26q4::libs($name) {}
++        }
++    }
++
++    rename ::read_liberty ::or26q4::read_liberty
++    proc ::read_liberty {args} {
++        if { $::or26q4::defined || [llength $::or26q4::names] == 0 } {
++            if { [lsearch -exact $args -corner] >= 0 } {
++                error "read_liberty -corner: define_corners has to come first, and all libraries before the design"
++            }
++            return [uplevel 1 [list ::or26q4::read_liberty {*}$args]]
++        }
++        set i [lsearch -exact $args -corner]
++        if { $i >= 0 } {
++            set corner [lindex $args [expr {$i + 1}]]
++            set args [lreplace $args $i [expr {$i + 1}]]
++        } else {
++            # OpenSTA 2: without -corner a library belongs to the command corner, the first one.
++            set corner [lindex $::or26q4::names 0]
++        }
++        if { [lsearch -exact $::or26q4::names $corner] < 0 } {
++            error "read_liberty: '$corner' is not the name of a corner"
++        }
++        set file [lindex $args end]
++        if { ![info exists ::or26q4::read_files($file)] } {
++            ::or26q4::read_liberty {*}$args
++            set ::or26q4::read_files($file) 1
++        }
++        lappend ::or26q4::libs($corner) $file
++    }
++
++    proc ::or26q4::define_scenes {} {
++        variable names
++        variable libs
++        variable defined
++        if { $defined || [llength $names] == 0 } {
++            return
++        }
++        set defined 1
++        foreach name $names {
++            if { [llength $libs($name)] == 0 } {
++                ::define_scene $name
++            } else {
++                ::define_scene $name -liberty $libs($name)
++            }
++        }
++        # [default] OpenSTA 2 left the FIRST corner as the command corner, define_scene leaves the LAST one. CTS,
++        # repair_design, repair_timing's buffer choice and PSM work on the command corner.
++        sta::set_scene [lindex $names 0]
++        say "scenes: $names; command scene: [lindex $names 0]"
++    }
++
++    foreach cmd {read_db link_design read_def read_sdc read_spef} {
++        rename ::$cmd ::or26q4::$cmd
++    }
++    foreach cmd {read_db link_design read_def read_sdc} {
++        proc ::$cmd {args} [string map [list @C $cmd] {
++            ::or26q4::define_scenes
++            return [uplevel 1 [list ::or26q4::@C {*}$args]]
++        }]
++    }
++    proc ::read_spef {args} {
++        ::or26q4::define_scenes
++        return [uplevel 1 [list ::or26q4::read_spef {*}[::or26q4::rename_option $args -corner -scene]]]
++    }
++
++    # ---- [name] -corner -> -scene / -scenes -------------------------------------------------------------------------
++    proc ::or26q4::rename_option {arguments from to} {
++        set i [lsearch -exact $arguments $from]
++        if { $i < 0 } {
++            return $arguments
++        }
++        return [lreplace $arguments $i $i $to]
++    }
++    foreach {cmd option} {
++        report_checks -scenes
++        report_check_types -scenes
++        report_clock_skew -scenes
++        report_clock_latency -scenes
++        find_timing_paths -scenes
++        report_power -scene
++        report_dcalc -scene
++        worst_slack -scene
++        total_negative_slack -scene
++        write_sdf -scene
++        write_timing_model -scene
++    } {
++        rename ::$cmd ::or26q4::$cmd
++        proc ::$cmd {args} [string map [list @C $cmd @O $option] {
++            return [uplevel 1 [list ::or26q4::@C {*}[::or26q4::rename_option $args -corner @O]]]
++        }]
++    }
++
++    # ---- legalizer: the new default of the tool, the negotiation legalizer, is kept. It moves fewer cells and gives
++    # shorter wires. OR26Q4_DIAMOND_LEGALIZER=1 in the environment brings the old diamond search back.
++    # The flag stays set in the process, so it also reaches the legalization inside global_route and repair_antennas.
++    rename ::detailed_placement ::or26q4::detailed_placement
++    proc ::or26q4::use_diamond {} {
++        return [expr {[info exists ::env(OR26Q4_DIAMOND_LEGALIZER)] && $::env(OR26Q4_DIAMOND_LEGALIZER) eq "1"}]
++    }
++    proc ::detailed_placement {args} {
++        if { ![::or26q4::use_diamond] } {
++            return [uplevel 1 [list ::or26q4::detailed_placement {*}$args]]
++        }
++        if { [lsearch -exact $args -use_diamond_legalizer] < 0 } {
++            lappend args -use_diamond_legalizer
++        }
++        ::or26q4::say "detailed_placement -use_diamond_legalizer"
++        return [uplevel 1 [list ::or26q4::detailed_placement {*}$args]]
++    }
++
++    # ---- [default] repair_antennas legalizes inside the tool --------------------------------------------------------
++    # There is no command that only sets the flag. One incremental diamond pass before the first diode sets it; it looks
++    # only at cells that are not placed, and any cell it moves is an error.
++    rename ::repair_antennas ::or26q4::repair_antennas
++    proc ::or26q4::locations {} {
++        set result [list]
++        foreach inst [[ord::get_db_block] getInsts] {
++            lappend result "[$inst getName] [$inst getLocation] [$inst getOrient] [$inst getPlacementStatus]"
++        }
++        return $result
++    }
++    proc ::or26q4::prime_diamond {} {
++        variable primed
++        if { [info exists primed] || ![use_diamond] } {
++            return
++        }
++        set primed 1
++        set before [locations]
++        detailed_placement -use_diamond_legalizer -incremental -quiet
++        if { [locations] ne $before } {
++            error "or26q4: selecting the diamond legalizer moved cells"
++        }
++        say "diamond legalizer selected for repair_antennas, no cell moved"
++    }
++    proc ::repair_antennas {args} {
++        ::or26q4::prime_diamond
++        # OpenROAD since 9274c892a (not in the pinned commit) runs detailed routing itself, with the options of the
++        # last detailed_route. drt.tcl does that with its own options, so keep it at one run.
++        if { [string match "*-skip_detailed_route*" [info body ::or26q4::repair_antennas]] } {
++            lappend args -skip_detailed_route
++        }
++        return [uplevel 1 [list ::or26q4::repair_antennas {*}$args]]
++    }
++
++    # ---- [default] fanout: new limit of 50 loads in repair_design when neither SDC nor library has one ---------------
++    # A design-wide limit that cannot be reached switches it off. Only if the SDC has no design-wide limit; the added line
++    # is taken out of every SDC written afterwards.
++    rename ::write_sdc ::or26q4::write_sdc
++    proc ::or26q4::sdc_text {} {
++        set f [file tempfile path]
++        close $f
++        ::or26q4::write_sdc -no_timestamp $path
++        set f [open $path r]
++        set text [read $f]
++        close $f
++        file delete $path
++        return $text
++    }
++    proc ::or26q4::fanout_line {} {
++        variable fanout_off
++        return "set_max_fanout\\s+$fanout_off\\S*\\s+\\\[current_design\\\]"
++    }
++    proc ::write_sdc {args} {
++        uplevel 1 [list ::or26q4::write_sdc {*}$args]
++        set path [lindex $args end]
++        if { [info exists ::or26q4::fanout_set] && [file exists $path] && [lsearch -exact $args -gzip] < 0 } {
++            set f [open $path r]
++            set lines [split [read $f] "\n"]
++            close $f
++            set f [open $path w]
++            puts -nonewline $f [join [lsearch -all -inline -not -regexp $lines "^[::or26q4::fanout_line]\\s*$"] "\n"]
++            close $f
++        }
++    }
++    rename ::repair_design ::or26q4::repair_design
++    proc ::repair_design {args} {
++        if { ![regexp -line {^\s*set_max_fanout\s.*\[current_design\]} [::or26q4::sdc_text]] } {
++            set_max_fanout $::or26q4::fanout_off [current_design]
++            set ::or26q4::fanout_set 1
++            ::or26q4::say "the SDC has no design-wide max fanout: repair_design keeps having no fanout limit"
++        }
++        return [uplevel 1 [list ::or26q4::repair_design {*}$args]]
++    }
++
++    # ---- [default] detailed_route resumes at iteration 3 when the database holds DRC markers of an earlier run --------
++    rename ::detailed_route ::or26q4::detailed_route
++    proc ::detailed_route {args} {
++        set category [[ord::get_db_block] findMarkerCategory DRC]
++        if { $category != "NULL" } {
++            odb::dbMarkerCategory_destroy $category
++            ::or26q4::say "DRC markers of the earlier routing removed: detailed_route starts at iteration 0"
++        }
++        return [uplevel 1 [list ::or26q4::detailed_route {*}$args]]
++    }
++
++    # ---- [default] set_pdnsim_net_voltage without -corner: was all corners, now only the command scene ----------------
++    rename ::set_pdnsim_net_voltage ::or26q4::set_pdnsim_net_voltage
++    proc ::set_pdnsim_net_voltage {args} {
++        if { [lsearch -exact $args -corner] >= 0 } {
++            return [uplevel 1 [list ::or26q4::set_pdnsim_net_voltage {*}$args]]
++        }
++        foreach name [lln::get_corner_names] {
++            uplevel 1 [list ::or26q4::set_pdnsim_net_voltage {*}$args -corner $name]
++        }
++    }
++
++    # ---- [name] global_placement -routability_check_overflow --------------------------------------------------------
++    # Gone together with the loop it steered. There is no equivalent, so a flow that sets it has to decide.
++    rename ::global_placement ::or26q4::global_placement
++    proc ::global_placement {args} {
++        if { [lsearch -exact $args -routability_check_overflow] >= 0 } {
++            error "PL_ROUTABILITY_OVERFLOW_THRESHOLD has no equivalent in this OpenROAD: unset it, and check the congestion"
++        }
++        # [default] was fixed at 446000000, is now at least 1 % of the HPWL of the design: differs on large designs
++        if { [lsearch -glob $args -ref*] < 0 } {
++            lappend args -reference_hpwl 446000000
++        }
++        return [uplevel 1 [list ::or26q4::global_placement {*}$args]]
++    }
++    # ---- [default] IR drop: LEF obstructions of macros count as metal ------------------------------------------------
++    # Used by irdrop.tcl only, which writes no layout.
++    proc ::or26q4::lef_without_obs {lef out} {
++        set in [open $lef r]
++        set f [open $out w]
++        set skip 0
++        while { [gets $in line] >= 0 } {
++            if { !$skip && [regexp {^\s*OBS\s*$} $line] } {
++                set skip 1
++            }
++            if { !$skip } {
++                puts $f $line
++            } elseif { [regexp {^\s*END\s*$} $line] } {
++                set skip 0
++            }
++        }
++        close $in
++        close $f
++        if { $skip } {
++            error "or26q4: OBS without END in $lef"
++        }
++    }
++    proc ::or26q4::read_design_without_macro_obs {} {
++        set lefs $::env(MACRO_LEFS)
++        set stripped [list]
++        foreach lef $lefs {
++            set out $::env(STEP_DIR)/no_obs_[llength $stripped]_[file tail $lef]
++            lef_without_obs $lef $out
++            lappend stripped $out
++        }
++        read_pnr_libs
++        set ::env(MACRO_LEFS) $stripped
++        read_lefs
++        set ::env(MACRO_LEFS) $lefs
++        puts "Reading layout at '$::env(CURRENT_DEF)'…"
++        read_def $::env(CURRENT_DEF)
++        file delete {*}$stripped
++        set_global_vars
++        read_current_sdc
++        set_dont_use_cells
++        say "IR drop: macro obstructions are not taken for metal ([llength $lefs] macro LEFs)"
++    }
++
++    ::or26q4::say "compatibility layer active"
++}
+diff --git a/librelane/scripts/openroad/drt.tcl b/librelane/scripts/openroad/drt.tcl
+index 81518db..ea9edbe 100755
+--- a/librelane/scripts/openroad/drt.tcl
++++ b/librelane/scripts/openroad/drt.tcl
+@@ -43,6 +43,8 @@ lappend drt_args -droute_end_iter $::env(DRT_OPT_ITERS)
+ lappend drt_args -or_seed $::env(DRT_SEED)
+ lappend drt_args -verbose 1
+ lappend drt_args {*}$drc_report_iter_step_arg
++# Needs an OpenROAD with the route-tail3 patch
++append_if_flag drt_args DRT_EARLY_FULL_REROUTE -early_full_reroute
+ drt_run 0 {*}$drt_args
+ 
+ write_views
+diff --git a/librelane/scripts/openroad/drt_antenna_repair.tcl b/librelane/scripts/openroad/drt_antenna_repair.tcl
+index 6012d06..ffce347 100755
+--- a/librelane/scripts/openroad/drt_antenna_repair.tcl
++++ b/librelane/scripts/openroad/drt_antenna_repair.tcl
+@@ -43,6 +43,12 @@ lappend drt_args -droute_end_iter $::env(DRT_OPT_ITERS)
+ lappend drt_args -or_seed 42
+ lappend drt_args -verbose 1
+ lappend drt_args {*}$drc_report_iter_step_arg
++# Needs an OpenROAD with the route-tail3 patch
++append_if_flag drt_args DRT_EARLY_FULL_REROUTE -early_full_reroute
++# Reroutes after antenna repair can have their own iteration limit
++if { [info exists ::env(DRT_ANTENNA_OPT_ITERS)] } {
++    lset drt_args 1 $::env(DRT_ANTENNA_OPT_ITERS)
++}
+ 
+ if { ![info exists ::env(DIODE_CELL)] } {
+     puts "\[INFO\] Skipping post-DRT antenna repair: 'DIODE_CELL' not set."
+diff --git a/librelane/scripts/openroad/irdrop.tcl b/librelane/scripts/openroad/irdrop.tcl
+index 60fbeec..649c59b 100644
+--- a/librelane/scripts/openroad/irdrop.tcl
++++ b/librelane/scripts/openroad/irdrop.tcl
+@@ -13,7 +13,13 @@
+ # limitations under the License.
+ source $::env(SCRIPTS_DIR)/openroad/common/io.tcl
+ 
+-read_current_odb
++if { [namespace exists ::or26q4] && [llength $::env(MACRO_LEFS)] } {
++    # PSM of OpenROAD 26Q4 takes the LEF obstructions of a macro for metal and stops with PSM-0043/PSM-0069 where a
++    # power strap crosses one. The old one did not look at them. Same design from the DEF, macro LEFs without OBS.
++    ::or26q4::read_design_without_macro_obs
++} else {
++    read_current_odb
++}
+ 
+ source $::env(SCRIPTS_DIR)/openroad/common/set_power_nets.tcl
+ source $::env(SCRIPTS_DIR)/openroad/common/set_rc.tcl
+diff --git a/librelane/steps/openroad.py b/librelane/steps/openroad.py
+index f120ff7..c07c461 100644
+--- a/librelane/steps/openroad.py
++++ b/librelane/steps/openroad.py
+@@ -2124,6 +2124,17 @@ class DetailedRouting(OpenROADStep):
+                 "Random seed for the order of nets to reroute. The default value is -1, and the allowed values are integers [0, MAX_INT].",
+                 default=-1,
+             ),
++            Variable(
++                "DRT_EARLY_FULL_REROUTE",
++                bool,
++                "Passes '-early_full_reroute' to detailed_route: when repairing single violations gets stuck, first reroute all nets of the remaining regions with violations. This can give different routes. Requires an OpenROAD build with the route-tail3 patch.",
++                default=False,
++            ),
++            Variable(
++                "DRT_ANTENNA_OPT_ITERS",
++                int | None,
++                "Specifies the maximum number of optimization iterations (1 to 64) for the detailed routing runs after antenna repair. If unset, DRT_OPT_ITERS is used. The first routing run always uses DRT_OPT_ITERS.",
++            ),
+             Variable(
+                 "DRT_SAVE_SNAPSHOTS",
+                 bool,
+@@ -2405,7 +2416,7 @@ class IRDropReport(OpenROADStep):
+     name = "IR Drop Report"
+     long_name = "Generate IR Drop Report"
+ 
+-    inputs = [DesignFormat.ODB, DesignFormat.SPEF]
++    inputs = [DesignFormat.ODB, DesignFormat.DEF, DesignFormat.SPEF]
+     outputs = []
+ 
+     config_vars = OpenROADStep.config_vars + [

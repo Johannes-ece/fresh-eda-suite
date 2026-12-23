@@ -1,0 +1,30 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:22:38 +0000
+Subject: [PATCH] sta: follow the same edges as levelization when updating
+ fanout paths
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The fanout previous-path update must not cross edges that the level
+order does not follow (disabled loops, preset/clear arcs when they are
+off, disabled bidirectional paths); otherwise threads of the same level
+could change the same paths.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+--- a/openroad/sta/search/Search.cc
++++ b/openroad/sta/search/Search.cc
+@@ -469,7 +469,11 @@
+         // replacing the fanout paths. The required time search does not
+         // follow previous paths through latch D->Q edges.
+         || role->isLatchDtoQ()
+-        || edge->isDisabledLoop())
++        || edge->isDisabledLoop()
++        // Same edges as Levelize::searchThru().
++        || (role == TimingRole::regSetClr()
++            && !variables_->presetClrArcsEnabled())
++        || isDisabledBidirectInstPath(edge))
+       continue;
+     VertexPathIterator path_iter(edge->to(graph_), graph_);
+     while (path_iter.hasNext()) {

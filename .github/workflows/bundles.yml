@@ -109,6 +109,58 @@ jobs:
           stamped=$("$(cat ../openroad-path)" -version | head -n 1 | sed 's/[[:space:]]*$//')
           echo "openroad -version: $stamped" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$stamped" = "$OPENROAD_VERSION"
+      - name: Regression tests of the modules the patches change
+        working-directory: src
+        # Both variants run the same tests. The baseline's result is only reported, so that a
+        # failure of the patched build can be told apart from one upstream already has. The
+        # patched build fails on any failing test but the known differences of the present
+        # queue (patches/README.md): two rsz tests whose .ok files match without the four sta
+        # patches 0018, 0019, 0021 and 0030.
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          known='^//openroad/rsz/test:'
+          known+='(inferred_clock_gator_time_borrow|repair_design3_verbose)-tcl_test$'
+          start=$(date +%s)
+          status=0
+          bazelisk test --keep_going --test_output=errors \
+            //openroad/grt/... //openroad/cts/... //openroad/rsz/... //openroad/drt/... \
+            //openroad/drc/... //openroad/psm/... //openroad/dpl/... //openroad/rcx/... \
+            //openroad/sta/... > ../bazel-test.log 2>&1 || status=$?
+          echo "test seconds: $(( $(date +%s) - start )), bazel exit status $status" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^Executed [0-9]+ out of [0-9]+ tests' ../bazel-test.log \
+            | tee -a "$GITHUB_STEP_SUMMARY" || true
+          grep -E '^//\S+\s+(FAILED|TIMEOUT|NO STATUS|INCOMPLETE|FLAKY)' ../bazel-test.log \
+            | awk '{print $1, $2, $3, $4}' > ../failed-tests.txt || true
+          echo "failing tests ($VARIANT): $(wc -l < ../failed-tests.txt)" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' ../failed-tests.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$VARIANT" = baseline ]; then
+            exit 0
+          fi
+          other=$(awk '{print $1}' ../failed-tests.txt | grep -Ev "$known" || true)
+          if [ -n "$other" ]; then
+            echo "failing beyond the known differences:" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "$other" | sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # Exit status 3: some tests failed (all of them known); anything else but 0 means the
+          # tests did not all build or run.
+          if [ "$status" != 0 ] && [ "$status" != 3 ]; then
+            grep -E 'ERROR:' ../bazel-test.log | head -20
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: openroad-tests-${{ matrix.variant }}
+          path: |
+            bazel-test.log
+            failed-tests.txt
+            src/bazel-testlogs/openroad/rsz/test/inferred_clock_gator_time_borrow-tcl_test/
+            src/bazel-testlogs/openroad/rsz/test/repair_design3_verbose-tcl_test/
+          retention-days: 14
       - name: Keep the flow test of the identity check
         if: matrix.variant == 'baseline'
         run: |

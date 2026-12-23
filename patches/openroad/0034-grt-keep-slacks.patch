@@ -1,0 +1,127 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 20:09:46 +0000
+Subject: [PATCH] grt: keep the net slacks until enough routes changed
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+Global routing estimated the parasitics and updated the timing for the
+slacks of its partial routes before every pass that ranks the nets,
+which takes far longer than the maze routing in between, while late
+passes move only a few nets. The slacks only
+rank the nets, so they are kept until more than a tenth of the routes
+changed. This can change routes.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/grt/src/fastroute/include/FastRoute.h b/openroad/grt/src/fastroute/include/FastRoute.h
+index 9ee6766c1..74152712f 100644
+--- a/openroad/grt/src/fastroute/include/FastRoute.h
++++ b/openroad/grt/src/fastroute/include/FastRoute.h
+@@ -1214,6 +1214,7 @@ class FastRouteCore
+   void checkRoute3D();
+   void StNetOrder();
+   float CalculatePartialSlack();
++  bool partialSlacksOutdated(const NetRouteMap& routes) const;
+   float getNetSlack(odb::dbNet* net);
+ 
+   // Resistance-aware related functions
+@@ -1400,6 +1401,14 @@ class FastRouteCore
+   bool allow_congestion_ = false;
+   bool congestion_only_ = false;
+   float critical_nets_percentage_;
++
++  // Calculate the slacks of the partial routes anew when more than this
++  // fraction of the nets has a new route.
++  static constexpr double kMaxStaleRoutes = 0.1;
++  // The slacks of net_ids_ in this run and the routes they were calculated
++  // from.
++  std::vector<float> partial_slacks_;
++  NetRouteMap partial_slack_routes_;
+   float res_aware_nets_percentage_ = 15;
+   bool is_fixed_nets_percentage_ = false;
+   static constexpr float kInitialResAwareNetsPercentage = 15.0f;
+diff --git a/openroad/grt/src/fastroute/src/FastRoute.cpp b/openroad/grt/src/fastroute/src/FastRoute.cpp
+index 69714562c..6d249ace6 100644
+--- a/openroad/grt/src/fastroute/src/FastRoute.cpp
++++ b/openroad/grt/src/fastroute/src/FastRoute.cpp
+@@ -2326,6 +2326,9 @@ NetRouteMap FastRouteCore::run()
+     fastrouteRender()->setGridVariables(tile_size_, x_corner_, y_corner_);
+   }
+ 
++  partial_slacks_.clear();
++  partial_slack_routes_.clear();
++
+   // TODO: check this size
+   int max_degree2 = 2 * max_degree_;
+   xcor_.resize(max_degree2);
+diff --git a/openroad/grt/src/fastroute/src/utility.cpp b/openroad/grt/src/fastroute/src/utility.cpp
+index 118314858..9e295bca7 100644
+--- a/openroad/grt/src/fastroute/src/utility.cpp
++++ b/openroad/grt/src/fastroute/src/utility.cpp
+@@ -1817,24 +1817,52 @@ void FastRouteCore::StNetOrder()
+   std::ranges::stable_sort(tree_order_cong_, compareSlack);
+ }
+ 
++// Whether enough nets have a new route since the slacks were calculated.
++bool FastRouteCore::partialSlacksOutdated(const NetRouteMap& routes) const
++{
++  if (partial_slacks_.size() != net_ids_.size()
++      || routes.size() != partial_slack_routes_.size()) {
++    return true;
++  }
++  size_t changed = 0;
++  auto old = partial_slack_routes_.begin();
++  for (const auto& [db_net, route] : routes) {
++    const auto& [old_net, old_route] = *old++;
++    if (db_net != old_net || route != old_route) {
++      changed++;
++    }
++  }
++  return changed > kMaxStaleRoutes * routes.size();
++}
++
+ float FastRouteCore::CalculatePartialSlack()
+ {
+-  std::vector<float> slacks;
+-  slacks.reserve(netCount());
+-  if (auto* estimator = service_registry_->find<est::ParasiticsService>()) {
+-    estimator->estimateAllGlobalRouteParasitics(num_threads_);
++  // The full timing update takes far longer than the maze routing between two
++  // of them, which moves only a few nets in the late iterations. The slacks
++  // only rank the nets, so keep them until enough of the routes changed.
++  NetRouteMap routes = getPlanarRoutes();
++  if (partialSlacksOutdated(routes)) {
++    if (auto* estimator = service_registry_->find<est::ParasiticsService>()) {
++      estimator->estimateAllGlobalRouteParasitics(num_threads_);
++    }
++    sta_->ensureGraph();
++    sta_->findRequireds();
++    partial_slacks_.clear();
++    partial_slacks_.reserve(net_ids_.size());
++    for (const int netID : net_ids_) {
++      partial_slacks_.push_back(readNetSetupSlack(nets_[netID]->getDbNet(),
++                                                  sta_->getDbNetwork(),
++                                                  sta_->graph(),
++                                                  sta_));
++    }
++    partial_slack_routes_ = std::move(routes);
+   }
+-  sta_->ensureGraph();
+-  sta_->findRequireds();
+-  for (const int& netID : net_ids_) {
+-    auto fr_net = nets_[netID];
+-    odb::dbNet* db_net = fr_net->getDbNet();
+-    float slack = readNetSetupSlack(
+-        db_net, sta_->getDbNetwork(), sta_->graph(), sta_);
+-    slacks.push_back(slack);
+-    fr_net->setSlack(slack);
++
++  for (size_t i = 0; i < net_ids_.size(); i++) {
++    nets_[net_ids_[i]]->setSlack(partial_slacks_[i]);
+   }
+ 
++  std::vector<float> slacks = partial_slacks_;
+   std::ranges::stable_sort(slacks);
+ 
+   // Find the slack threshold based on the percentage of critical nets

@@ -1,0 +1,101 @@
+--- a/librelane/scripts/openroad/common/resizer.tcl
++++ b/librelane/scripts/openroad/common/resizer.tcl
+@@ -11,25 +11,58 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++
++# Returns the elements of `names` that match `rx`, in order, with repeats.
++# Tcl rebuilds the matcher of a regular expression for every string, which is
++# slow for a long expression. So names are first tested in blocks, one name per
++# line (-line: ^ and $ match at line ends, . and [^...] do not match a newline),
++# and only a block with a match is split up. Expressions for which a name could
++# match alone but not inside a block are tested one by one throughout.
++proc names_matching_rx {rx names {size 256}} {
++    if { $size > 1
++        && ([regexp {^\*\*\*|^\(\?[a-z]|\(\?[=!<]|\\[AZ]} $rx]
++            || [string first "\n" [join $names]] >= 0) } {
++        set size 1
++    }
++    set result [list]
++    set count [llength $names]
++    for {set i 0} {$i < $count} {incr i $size} {
++        if { $size == 1 } {
++            set name [lindex $names $i]
++            if { [regexp -- $rx $name] } {
++                lappend result $name
++            }
++            continue
++        }
++        set block [lrange $names $i [expr {$i + $size - 1}]]
++        if { [regexp -line -- $rx [join $block "\n"]] } {
++            lappend result {*}[names_matching_rx $rx $block [expr {$size / 4}]]
++        }
++    }
++    return $result
++}
++
+ proc set_dont_touch_objects {args} {
+     set rx $::env(RSZ_DONT_TOUCH_RX)
+     if { $rx != {^$} } {
+         set odb_nets [$::block getNets]
++        set names [list]
+         foreach net $odb_nets {
+-            set net_name [odb::dbNet_getName $net]
+-            if { [regexp "$rx" $net_name full] } {
+-                puts "\[INFO\] Net '$net_name' matched don't touch regular expression, setting as don't touch…"
+-                set_dont_touch "$net_name"
+-            }
++            lappend names [odb::dbNet_getName $net]
++        }
++        foreach net_name [names_matching_rx $rx $names] {
++            puts "\[INFO\] Net '$net_name' matched don't touch regular expression, setting as don't touch…"
++            set_dont_touch "$net_name"
+         }
+ 
+         set odb_insts [$::block getInsts]
++        set names [list]
+         foreach inst $odb_insts {
+-            set inst_name [odb::dbInst_getName $inst]
+-            if { [regexp "$rx" $inst_name full] } {
+-                puts "\[INFO\] Instance '$inst_name' matched don't touch regular expression, setting as don't touch..."
+-                set_dont_touch "$inst_name"
+-            }
++            lappend names [odb::dbInst_getName $inst]
++        }
++        foreach inst_name [names_matching_rx $rx $names] {
++            puts "\[INFO\] Instance '$inst_name' matched don't touch regular expression, setting as don't touch..."
++            set_dont_touch "$inst_name"
+         }
+     }
+ 
+@@ -42,19 +75,21 @@
+     set rx $::env(RSZ_DONT_TOUCH_RX)
+     if { $rx != {^$} } {
+         set odb_nets [$::block getNets]
++        set names [list]
+         foreach net $odb_nets {
+-            set net_name [odb::dbNet_getName $net]
+-            if { [regexp "$rx" $net_name full] } {
+-                unset_dont_touch "$net_name"
+-            }
++            lappend names [odb::dbNet_getName $net]
++        }
++        foreach net_name [names_matching_rx $rx $names] {
++            unset_dont_touch "$net_name"
+         }
+ 
+         set odb_insts [$::block getInsts]
++        set names [list]
+         foreach inst $odb_insts {
+-            set inst_name [odb::dbInst_getName $inst]
+-            if { [regexp "$rx" $inst_name full] } {
+-                unset_dont_touch "$inst_name"
+-            }
++            lappend names [odb::dbInst_getName $inst]
++        }
++        foreach inst_name [names_matching_rx $rx $names] {
++            unset_dont_touch "$inst_name"
+         }
+     }
+ 

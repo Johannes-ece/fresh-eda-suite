@@ -1,0 +1,171 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:07:14 +0000
+Subject: [PATCH] psm: handle a strap that nothing connects to
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+A short strap on the highest layer of a net with nothing else on it has
+a node without connections; check_power_grid and analyze_power_grid
+failed on it. Such a node now still gets a voltage.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/psm/src/ir_solver.cpp b/openroad/psm/src/ir_solver.cpp
+index 81a98788047e4ca16c6aafc50ac693596a664d1e..a5fc8b6e19b00e114894eba31644ba30f5b651be 100644
+--- a/openroad/psm/src/ir_solver.cpp
++++ b/openroad/psm/src/ir_solver.cpp
+@@ -343,7 +343,13 @@ bool IRSolver::checkOpen()
+ 
+     node->setVisited(true);
+ 
+-    for (const auto* conn : connections_map.at(node)) {
++    // a shape with nothing else on it has a node without connections
++    const auto find_connections = connections_map.find(node);
++    if (find_connections == connections_map.end()) {
++      continue;
++    }
++
++    for (const auto* conn : find_connections->second) {
+       Node* next = conn->getOtherNode(node);
+       if (next->isVisited()) {
+         // already been here, so we do not need to add it to the queue
+@@ -2181,6 +2187,13 @@ void IRSolver::solve(sta::Scene* corner,
+ 
+   std::map<Node*, Connection::ConnectionSet> node_connections
+       = getNodeConnectionMap(conductance);
++  // a shape with nothing else on it has a node without connections, which
++  // still needs a voltage
++  for (const auto& [layer, layer_nodes] : network_->getNodes()) {
++    for (const auto& node : layer_nodes) {
++      node_connections.try_emplace(node.get());
++    }
++  }
+   Node::NodeSet all_nodes;
+   for (const auto& [node, conns] : node_connections) {
+     all_nodes.insert(node);
+diff --git a/openroad/psm/test/BUILD b/openroad/psm/test/BUILD
+index 91219567014e5c791e093456399fd8c6c600c956..9f865563a00c5acf6051069c851333d75cfbcfff 100644
+--- a/openroad/psm/test/BUILD
++++ b/openroad/psm/test/BUILD
+@@ -31,6 +31,7 @@ COMPULSORY_TESTS = [
+     "check_power_grid_disconnected_macro",
+     "check_power_grid_empty_net",
+     "check_power_grid_floorplanning",
++    "check_power_grid_isolated_strap",
+     "check_power_grid_macros",
+     "check_power_grid_ok_disconnected",
+     "check_power_grid_require_bterms_fail",
+diff --git a/openroad/psm/test/check_power_grid_isolated_strap.def b/openroad/psm/test/check_power_grid_isolated_strap.def
+new file mode 100644
+index 0000000000000000000000000000000000000000..e57c2b3c10d43b2802b44b96c8b51fa296026f27
+--- /dev/null
++++ b/openroad/psm/test/check_power_grid_isolated_strap.def
+@@ -0,0 +1,20 @@
++# A metal1 VDD rail with one cell on it, and a short metal4 strap on each of
++# VDD and VSS with no vias.
++VERSION 5.8 ;
++DIVIDERCHAR "/" ;
++BUSBITCHARS "[]" ;
++DESIGN isolated_strap ;
++UNITS DISTANCE MICRONS 2000 ;
++DIEAREA ( 0 0 ) ( 7600 8400 ) ;
++ROW ROW_0 FreePDK45_38x28_10R_NP_162NW_34O 0 2800 N DO 20 BY 1 STEP 380 0 ;
++COMPONENTS 1 ;
++    - u1 INV_X1 + PLACED ( 0 2800 ) N ;
++END COMPONENTS
++SPECIALNETS 2 ;
++    - VDD ( * VDD ) + USE POWER
++      + ROUTED metal1 340 + SHAPE FOLLOWPIN ( 0 5600 ) ( 7600 5600 )
++      NEW metal4 560 + SHAPE STRIPE ( 4000 4600 ) ( 4000 6600 ) ;
++    - VSS + USE GROUND
++      + ROUTED metal4 560 + SHAPE STRIPE ( 6000 4600 ) ( 6000 6600 ) ;
++END SPECIALNETS
++END DESIGN
+diff --git a/openroad/psm/test/check_power_grid_isolated_strap.ok b/openroad/psm/test/check_power_grid_isolated_strap.ok
+new file mode 100644
+index 0000000000000000000000000000000000000000..2049f28032b8bdff55145aeeb180f022f30eb0ab
+--- /dev/null
++++ b/openroad/psm/test/check_power_grid_isolated_strap.ok
+@@ -0,0 +1,52 @@
++[INFO ODB-0227] LEF file: Nangate45/Nangate45.lef, created 22 layers, 27 vias, 135 library cells
++[INFO ODB-0128] Design: isolated_strap
++[INFO ODB-0131]     Created 1 components and 4 component-terminals.
++[INFO ODB-0132]     Created 2 special nets and 1 connections.
++[WARNING PSM-0038] Unconnected shape on net VDD at (0.000um, 2.715um) - (0.040um, 2.885um), layer: metal1.
++[WARNING PSM-0038] Unconnected shape on net VDD at (0.040um, 2.375um) - (0.110um, 2.885um), layer: metal1.
++[WARNING PSM-0038] Unconnected shape on net VDD at (0.110um, 2.715um) - (3.800um, 2.885um), layer: metal1.
++[WARNING PSM-0039] Unconnected instance u1/VDD at location (0.133um, 2.715um).
++[ERROR PSM-0069] Check connectivity failed on VDD.
++PSM-0069
++[INFO PSM-0040] All shapes on net VSS are connected.
++1
++[INFO PSM-0040] All shapes on net VSS are connected.
++[INFO PSM-0073] Using bump pattern on metal4 with x-pitch 140.0000um, y-pitch 140.0000um, and size 70.0000um with a reduction factor of 3x.
++########## IR report #################
++Net              : VSS
++Corner           : default
++Total power      : 0.00e+00 W
++Supply voltage   : 0.00e+00 V
++Worstcase voltage: 0.00e+00 V
++Average voltage  : 0.00e+00 V
++Average IR drop  : 0.00e+00 V
++Worstcase IR drop: 0.00e+00 V
++Percentage drop  : 0.00 %
++######################################
++########## EM analysis ###############
++Net                : VSS
++Corner             : default
++Maximum current    : 0.00e+00 A
++Average current    : 0.00e+00 A
++Number of resistors: 0
++######################################
++[INFO PSM-0040] All shapes on net VSS are connected.
++[INFO PSM-0073] Using bump pattern on metal4 with x-pitch 140.0000um, y-pitch 140.0000um, and size 70.0000um with a reduction factor of 3x.
++########## IR report #################
++Net              : VSS
++Corner           : default
++Total power      : 0.00e+00 W
++Supply voltage   : 0.00e+00 V
++Worstcase voltage: 0.00e+00 V
++Average voltage  : 0.00e+00 V
++Average IR drop  : 0.00e+00 V
++Worstcase IR drop: 0.00e+00 V
++Percentage drop  : 0.00 %
++######################################
++########## EM analysis ###############
++Net                : VSS
++Corner             : default
++Maximum current    : 0.00e+00 A
++Average current    : 0.00e+00 A
++Number of resistors: 0
++######################################
+diff --git a/openroad/psm/test/check_power_grid_isolated_strap.tcl b/openroad/psm/test/check_power_grid_isolated_strap.tcl
+new file mode 100644
+index 0000000000000000000000000000000000000000..890074c65148fd9a092860073a22980a155c4664
+--- /dev/null
++++ b/openroad/psm/test/check_power_grid_isolated_strap.tcl
+@@ -0,0 +1,23 @@
++# Check that check_power_grid and analyze_power_grid handle a strap that
++# nothing connects to.  It is on the highest layer of the net, so the
++# connectivity check starts from it, and it is too short to hold more than
++# one node.
++#
++# VDD also has a rail, so it must be reported as open.  VSS is only the
++# strap, so all of it is connected and it can be analyzed, with and without
++# a source resistance.
++source helpers.tcl
++
++read_lef Nangate45/Nangate45.lef
++read_def check_power_grid_isolated_strap.def
++read_liberty Nangate45/Nangate45_typ.lib
++
++foreach net {VDD VSS} {
++  catch { check_power_grid -net $net -dont_require_terminals } err
++  puts $err
++}
++
++foreach resistance {0 10} {
++  set_pdnsim_source_settings -external_resistance $resistance
++  analyze_power_grid -net VSS -enable_em
++}

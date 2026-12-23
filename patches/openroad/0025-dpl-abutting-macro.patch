@@ -1,0 +1,499 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:07:14 +0000
+Subject: [PATCH] dpl: move cells off abutting macros
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The rough legalization that the resizer calls for a cell it moved or
+inserted could put the cell from one macro onto an abutting one, or
+leave a cell in the die margin on a macro at the core edge. It now
+searches the edges of all macros in the way, nearest first.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/dpl/include/dpl/Opendp.h b/openroad/dpl/include/dpl/Opendp.h
+index f4feef223684be89f76eb60354d3a859e1bde583..b4bef81a8da96d6155a9d3d8ed9e5aaf8beb7438 100644
+--- a/openroad/dpl/include/dpl/Opendp.h
++++ b/openroad/dpl/include/dpl/Opendp.h
+@@ -104,8 +104,8 @@ class Opendp
+   Opendp(const Opendp&) = delete;
+   Opendp& operator=(const Opendp&) = delete;
+ 
+-  void legalCellPos(odb::dbInst* db_inst);  // call from rsz
+-  void initMacrosAndGrid();                 // call from rsz
++  void roughLegalizeCell(odb::dbInst* db_inst);  // call from rsz
++  void initMacrosAndGrid();                      // call from rsz
+ 
+   // legalize/report
+   // max_displacment is in sites. use zero for defaults.
+@@ -218,7 +218,8 @@ class Opendp
+   using YCoordToGap = std::map<DbuY, std::vector<std::unique_ptr<GapInfo>>>;
+ 
+   friend class OpendpTest_IsPlaced_Test;
+-  friend class CheckPlacementTest_LegalCellPosRebuildsReleasedGridOnce_Test;
++  friend class
++      CheckPlacementTest_RoughLegalizeCellRebuildsReleasedGridOnce_Test;
+   friend class CheckPlacementTest_DiamondSearchOutOfFenceRespectsMaxDisp_Test;
+   friend class CheckPlacementTest_DiamondSearchOrderingAndTieBreaking_Test;
+   friend class Graphics;
+@@ -287,9 +288,10 @@ class Opendp
+   GridPt legalGridPt(const Node* cell, const DbuPt& pt) const;
+   DbuPt legalPt(const Node* cell, bool padded) const;
+   GridPt legalGridPt(const Node* cell, bool padded) const;
++  const Node* overlappingBlock(const Node* cell, const DbuPt& pt) const;
+   DbuPt nearestBlockEdge(const Node* cell,
+                          const DbuPt& legal_pt,
+-                         const odb::Rect& block_bbox) const;
++                         const Node* block) const;
+ 
+   bool moveHopeless(const Node* cell, GridX& grid_x, GridY& grid_y) const;
+   void placeGroups();
+diff --git a/openroad/dpl/src/Place.cpp b/openroad/dpl/src/Place.cpp
+index fbc9e304ff8b994d3c06ae3f809a4a188803e44e..a858eca196c03de002cb37adbb89024a6331c094 100644
+--- a/openroad/dpl/src/Place.cpp
++++ b/openroad/dpl/src/Place.cpp
+@@ -7,11 +7,15 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
++#include <functional>
+ #include <limits>
+ #include <memory>
++#include <queue>
+ #include <random>
+ #include <set>
+ #include <string>
++#include <unordered_set>
++#include <utility>
+ #include <vector>
+ 
+ #include "LegalSiteFinder.h"
+@@ -1156,36 +1160,83 @@ GridPt Opendp::legalGridPt(const Node* cell, const DbuPt& pt) const
+   return GridPt(grid_->gridX(legal.x), grid_->gridSnapDownY(legal.y));
+ }
+ 
++const Node* Opendp::overlappingBlock(const Node* cell, const DbuPt& pt) const
++{
++  const odb::Rect bbox(pt.x.v,
++                       pt.y.v,
++                       pt.x.v + cell->getWidth().v,
++                       pt.y.v + cell->getHeight().v);
++  const GridRect grid_box = grid_->gridCovering(bbox);
++  for (GridY y = grid_box.ylo; y < grid_box.yhi; ++y) {
++    for (GridX x = grid_box.xlo; x < grid_box.xhi; ++x) {
++      const Pixel* pixel = grid_->gridPixel(x, y);
++      if (pixel && pixel->cell && pixel->cell->isBlock()) {
++        return pixel->cell;
++      }
++    }
++  }
++  return nullptr;
++}
++
+ DbuPt Opendp::nearestBlockEdge(const Node* cell,
+                                const DbuPt& legal_pt,
+-                               const odb::Rect& block_bbox) const
++                               const Node* block) const
+ {
+-  const DbuX legal_x = legal_pt.x;
+-  const DbuY legal_y = legal_pt.y;
+-
+-  const DbuX x_min_dist = abs(legal_x - block_bbox.xMin());
+-  const DbuX x_max_dist
+-      = abs(DbuX{block_bbox.xMax()} - (legal_x + cell->getWidth()));
+-  const DbuY y_min_dist = abs(legal_y - block_bbox.yMin());
+-  const DbuY y_max_dist
+-      = abs(DbuY{block_bbox.yMax()} - (legal_y + cell->getHeight()));
+-
+-  const int min_dist
+-      = std::min({x_min_dist.v, x_max_dist.v, y_min_dist.v, y_max_dist.v});
+-
+-  if (min_dist == x_min_dist) {  // left of block
+-    return legalPt(cell,
+-                   {DbuX{block_bbox.xMin()} - cell->getWidth(), legal_pt.y});
+-  }
+-  if (min_dist == x_max_dist) {  // right of block
+-    return legalPt(cell, {DbuX{block_bbox.xMax()}, legal_pt.y});
+-  }
+-  if (min_dist == y_min_dist) {  // below block
+-    return legalPt(cell,
+-                   {legal_pt.x, DbuY{block_bbox.yMin() - cell->getHeight().v}});
++  struct Candidate
++  {
++    int64_t dist;
++    DbuPt pt;
++    bool operator>(const Candidate& other) const { return dist > other.dist; }
++  };
++
++  std::priority_queue<Candidate, std::vector<Candidate>, std::greater<>>
++      candidates;
++  std::unordered_set<const Node*> visited_blocks;
++  visited_blocks.insert(block);
++
++  const DbuX site_width = grid_->getSiteWidth();
++  const GridY row_count = grid_->getRowCount();
++
++  auto push_block_edges = [&](const odb::Rect& rect, const DbuPt& ref_pt) {
++    const GridRect grid_box = grid_->gridCovering(rect);
++
++    const DbuX left_x = gridToDbu(grid_box.xlo, site_width) - cell->getWidth();
++    const DbuX right_x = gridToDbu(grid_box.xhi, site_width);
++
++    const DbuY below_y = grid_->gridYToDbu(grid_box.ylo) - cell->getHeight();
++    const DbuY above_y = grid_->gridYToDbu(std::min(grid_box.yhi, row_count));
++
++    const DbuPt cell_edges[4] = {
++        legalPt(cell, {left_x, ref_pt.y}),
++        legalPt(cell, {right_x, ref_pt.y}),
++        legalPt(cell, {ref_pt.x, below_y}),
++        legalPt(cell, {ref_pt.x, above_y}),
++    };
++    for (const DbuPt& edge_pt : cell_edges) {
++      const int64_t dist
++          = std::abs(static_cast<int64_t>(edge_pt.x.v) - legal_pt.x.v)
++            + std::abs(static_cast<int64_t>(edge_pt.y.v) - legal_pt.y.v);
++      candidates.push({.dist = dist, .pt = edge_pt});
++    }
++  };
++
++  push_block_edges(block->getBBox(), legal_pt);
++  const DbuPt fallback = candidates.top().pt;
++
++  while (!candidates.empty()) {
++    const DbuPt cand = candidates.top().pt;
++    candidates.pop();
++
++    const Node* hit = overlappingBlock(cell, cand);
++    if (hit == nullptr) {
++      return cand;
++    }
++    if (visited_blocks.insert(hit).second) {
++      push_block_edges(hit->getBBox(), cand);
++    }
+   }
+-  // above block
+-  return legalPt(cell, {legal_pt.x, DbuY{block_bbox.yMax()}});
++
++  return fallback;
+ }
+ 
+ // Find the nearest valid site left/right/above/below, if any.
+@@ -1264,40 +1315,16 @@ void Opendp::initMacrosAndGrid()
+ 
+ DbuPt Opendp::pointOffMacro(const Node& cell)
+ {
+-  // Get cell position
+-  const DbuPt init = initialLocation(&cell, false);
+-  const odb::Rect bbox(init.x.v,
+-                       init.y.v,
+-                       init.x.v + cell.getWidth().v,
+-                       init.y.v + cell.getHeight().v);
+-
+-  const GridRect grid_box = grid_->gridCovering(bbox);
+-
+-  Pixel* pixel1 = grid_->gridPixel(grid_box.xlo, grid_box.ylo);
+-  Pixel* pixel2 = grid_->gridPixel(grid_box.xhi, grid_box.ylo);
+-  Pixel* pixel3 = grid_->gridPixel(grid_box.xlo, grid_box.yhi);
+-  Pixel* pixel4 = grid_->gridPixel(grid_box.xhi, grid_box.yhi);
+-
+-  Node* block = nullptr;
+-  if (pixel1 && pixel1->cell && pixel1->cell->isBlock()) {
+-    block = pixel1->cell;
+-  } else if (pixel2 && pixel2->cell && pixel2->cell->isBlock()) {
+-    block = pixel2->cell;
+-  } else if (pixel3 && pixel3->cell && pixel3->cell->isBlock()) {
+-    block = pixel3->cell;
+-  } else if (pixel4 && pixel4->cell && pixel4->cell->isBlock()) {
+-    block = pixel4->cell;
+-  }
+-
+-  if (block && block->isBlock()) {
+-    // Get new legal position
+-    const odb::Rect block_bbox = block->getBBox();
+-    return nearestBlockEdge(&cell, init, block_bbox);
++  // Clamp into the core first: a cell in the die margin covers no pixels,
++  // so the macro it would be clamped onto would go unseen.
++  const DbuPt init = legalPt(&cell, initialLocation(&cell, false));
++  if (const Node* block = overlappingBlock(&cell, init)) {
++    return nearestBlockEdge(&cell, init, block);
+   }
+   return init;
+ }
+ 
+-void Opendp::legalCellPos(odb::dbInst* db_inst)
++void Opendp::roughLegalizeCell(odb::dbInst* db_inst)
+ {
+   if (db_inst->getPlacementStatus().isFixed()) {
+     return;
+@@ -1380,7 +1407,7 @@ DbuPt Opendp::legalPt(const Node* cell, const bool padded) const
+           && legal_pt.x <= block_bbox.xMax()
+           && (legal_pt.y + cell->getHeight()) >= block_bbox.yMin()
+           && legal_pt.y <= block_bbox.yMax()) {
+-        legal_pt = nearestBlockEdge(cell, legal_pt, block_bbox);
++        legal_pt = nearestBlockEdge(cell, legal_pt, block);
+       }
+     }
+   }
+diff --git a/openroad/dpl/test/dpl_test.cc b/openroad/dpl/test/dpl_test.cc
+index 04f1e3d5140430c6760d604a29abba80cc0b42c8..04b4215df9be47eea047ed326ec1194734809b1c 100644
+--- a/openroad/dpl/test/dpl_test.cc
++++ b/openroad/dpl/test/dpl_test.cc
+@@ -667,11 +667,11 @@ TEST_F(IncrementalWindowSupplyTest, LegalCellsCountAsMovable)
+   EXPECT_NE(error, "DPL-1107");
+ }
+ 
+-TEST_F(CheckPlacementTest, LegalCellPosAfterDetailedPlacementLeavesMacro)
++TEST_F(CheckPlacementTest, RoughLegalizeCellAfterDetailedPlacementLeavesMacro)
+ {
+   // detailed_placement frees its pixel grid on return. The resizer then
+-  // calls legalCellPos for a cell it moved, without placing again, and the
+-  // cell must still be moved off a macro, which legalCellPos finds in the
++  // calls roughLegalizeCell for a cell it moved, without placing again, and the
++  // cell must still be moved off a macro, which roughLegalizeCell finds in the
+   // pixels.
+   // The macro is away from the core's edges, so the cell has room beside it.
+   odb::dbInst* macro = makeCell("BLOCK1",
+@@ -693,17 +693,17 @@ TEST_F(CheckPlacementTest, LegalCellPosAfterDetailedPlacementLeavesMacro)
+   buf->setLocation(kCoreX + 11 * kSiteWidth, kCoreY + kRowHeight);
+   ASSERT_TRUE(buf->getBBox()->getBox().overlaps(macro_box));
+ 
+-  dp_.legalCellPos(buf);
++  dp_.roughLegalizeCell(buf);
+ 
+   EXPECT_FALSE(buf->getBBox()->getBox().overlaps(macro_box));
+ }
+ 
+-TEST_F(CheckPlacementTest, LegalCellPosAfterFixedOnlyCheckLeavesMacro)
++TEST_F(CheckPlacementTest, RoughLegalizeCellAfterFixedOnlyCheckLeavesMacro)
+ {
+   // A fixed-only check_placement clears the whole grid on return, rows and
+   // pixels, along with the network it made without the movable cells. The
+-  // resizer can still call legalCellPos for a cell it moved, and the cell
+-  // must be moved off a macro, which legalCellPos finds in the pixels.
++  // resizer can still call roughLegalizeCell for a cell it moved, and the cell
++  // must be moved off a macro, which roughLegalizeCell finds in the pixels.
+   odb::dbInst* macro = makeCell("BLOCK1",
+                                 "macro",
+                                 {kCoreX + 10 * kSiteWidth, kCoreY},
+@@ -721,7 +721,7 @@ TEST_F(CheckPlacementTest, LegalCellPosAfterFixedOnlyCheckLeavesMacro)
+   buf->setLocation(kCoreX + 11 * kSiteWidth, kCoreY + kRowHeight);
+   ASSERT_TRUE(buf->getBBox()->getBox().overlaps(macro_box));
+ 
+-  dp_.legalCellPos(buf);
++  dp_.roughLegalizeCell(buf);
+ 
+   EXPECT_FALSE(buf->getBBox()->getBox().overlaps(macro_box));
+ }
+@@ -914,12 +914,12 @@ TEST_F(CheckPlacementTest, DiamondSearchOrderingAndTieBreaking)
+   EXPECT_EQ(pt.y, GridY{2});
+ }
+ 
+-TEST_F(CheckPlacementTest, LegalCellPosWithoutGridLeavesMacro)
++TEST_F(CheckPlacementTest, RoughLegalizeCellWithoutGridLeavesMacro)
+ {
+   // No dpl command has run, so the grid was never made. The resizer calls
+-  // legalCellPos for a buffer it inserted under global route parasitics,
+-  // and the cell must be moved off a macro, which legalCellPos finds in the
+-  // pixels.
++  // roughLegalizeCell for a buffer it inserted under global route parasitics,
++  // and the cell must be moved off a macro, which roughLegalizeCell finds in
++  // the pixels.
+   odb::dbInst* macro = makeCell("BLOCK1",
+                                 "macro",
+                                 {kCoreX + 10 * kSiteWidth, kCoreY},
+@@ -934,14 +934,14 @@ TEST_F(CheckPlacementTest, LegalCellPosWithoutGridLeavesMacro)
+   const odb::Rect macro_box = macro->getBBox()->getBox();
+   ASSERT_TRUE(buf->getBBox()->getBox().overlaps(macro_box));
+ 
+-  dp_.legalCellPos(buf);
++  dp_.roughLegalizeCell(buf);
+ 
+   EXPECT_FALSE(buf->getBBox()->getBox().overlaps(macro_box));
+ }
+ 
+-TEST_F(CheckPlacementTest, LegalCellPosRebuildsReleasedGridOnce)
++TEST_F(CheckPlacementTest, RoughLegalizeCellRebuildsReleasedGridOnce)
+ {
+-  // detailed_placement frees the pixels on return. The first legalCellPos
++  // detailed_placement frees the pixels on return. The first roughLegalizeCell
+   // after it makes them again; the ones after that use them as they are.
+   odb::dbInst* macro = makeCell("BLOCK1",
+                                 "macro",
+@@ -960,7 +960,7 @@ TEST_F(CheckPlacementTest, LegalCellPosRebuildsReleasedGridOnce)
+ 
+   const odb::Rect macro_box = macro->getBBox()->getBox();
+   buf->setLocation(kCoreX + 11 * kSiteWidth, kCoreY + kRowHeight);
+-  dp_.legalCellPos(buf);
++  dp_.roughLegalizeCell(buf);
+   EXPECT_FALSE(buf->getBBox()->getBox().overlaps(macro_box));
+   ASSERT_TRUE(dp_.grid_->hasPixels());
+ 
+@@ -971,7 +971,7 @@ TEST_F(CheckPlacementTest, LegalCellPosRebuildsReleasedGridOnce)
+   pixel->util = 42.0;
+ 
+   buf->setLocation(kCoreX + 12 * kSiteWidth, kCoreY + kRowHeight);
+-  dp_.legalCellPos(buf);
++  dp_.roughLegalizeCell(buf);
+   EXPECT_FALSE(buf->getBBox()->getBox().overlaps(macro_box));
+   EXPECT_EQ(dp_.grid_->gridPixel(GridX{0}, GridY{0})->util, 42.0);
+ }
+@@ -1143,6 +1143,127 @@ TEST(DetailedMgrTest, RequiresConnectivity)
+   }
+ }
+ 
++TEST_F(CheckPlacementTest, RoughLegalizeCellMovesOffAbuttingMacros)
++{
++  odb::dbInst* macro1 = makeCell("BLOCK1",
++                                 "macro1",
++                                 {kCoreX + 10 * kSiteWidth, kCoreY},
++                                 odb::dbPlacementStatus::FIRM);
++  ASSERT_NE(macro1, nullptr);
++  const odb::Rect macro1_box = macro1->getBBox()->getBox();
++
++  odb::dbInst* macro2 = makeCell("BLOCK1",
++                                 "macro2",
++                                 {macro1_box.xMax(), kCoreY},
++                                 odb::dbPlacementStatus::FIRM);
++  ASSERT_NE(macro2, nullptr);
++  const odb::Rect macro2_box = macro2->getBBox()->getBox();
++
++  // Place buf inside macro1 near the shared edge with macro2; moving to
++  // macro1's nearest edge (right) would land on macro2.
++  odb::dbInst* buf
++      = makeCell("BUF_X1",
++                 "buf",
++                 {macro1_box.xMax() - 2 * kSiteWidth, kCoreY + kRowHeight},
++                 odb::dbPlacementStatus::PLACED);
++  ASSERT_NE(buf, nullptr);
++  ASSERT_TRUE(buf->getBBox()->getBox().overlaps(macro1_box));
++
++  dp_.roughLegalizeCell(buf);
++
++  const odb::Rect moved_box = buf->getBBox()->getBox();
++  EXPECT_FALSE(moved_box.overlaps(macro1_box));
++  EXPECT_FALSE(moved_box.overlaps(macro2_box));
++}
++
++TEST_F(CheckPlacementTest, RoughLegalizeCellMovesOffMisalignedMacro)
++{
++  // Macro shifted by < half a site/row so naive rounding via legalPt would
++  // snap back onto the macro's own covered pixels.
++  odb::dbInst* macro = makeCell(
++      "BLOCK1",
++      "macro",
++      {kCoreX + 10 * kSiteWidth + kSiteWidth / 4, kCoreY + kRowHeight / 4},
++      odb::dbPlacementStatus::FIRM);
++  ASSERT_NE(macro, nullptr);
++  const odb::Rect macro_box = macro->getBBox()->getBox();
++
++  odb::dbInst* buf = makeCell(
++      "BUF_X1",
++      "buf",
++      {macro_box.xMax() - 2 * kSiteWidth, macro_box.yMin() + kRowHeight},
++      odb::dbPlacementStatus::PLACED);
++  ASSERT_NE(buf, nullptr);
++  ASSERT_TRUE(buf->getBBox()->getBox().overlaps(macro_box));
++
++  dp_.roughLegalizeCell(buf);
++
++  EXPECT_FALSE(buf->getBBox()->getBox().overlaps(macro_box));
++}
++
++TEST_F(CheckPlacementTest, RoughLegalizeCellMovesAroundLShapedAbuttingMacros)
++{
++  // macro1 along left core edge, macro2 abutting macro1 on the right and
++  // spanning the bottom rows so escaping requires stepping around the corner.
++  odb::dbInst* macro1 = makeCell(
++      "BLOCK1", "macro1", {kCoreX, kCoreY}, odb::dbPlacementStatus::FIRM);
++  ASSERT_NE(macro1, nullptr);
++  const odb::Rect macro1_box = macro1->getBBox()->getBox();
++
++  odb::dbInst* macro2 = makeCell("BLOCK1",
++                                 "macro2",
++                                 {macro1_box.xMax(), kCoreY},
++                                 odb::dbPlacementStatus::FIRM);
++  ASSERT_NE(macro2, nullptr);
++  const odb::Rect macro2_box = macro2->getBBox()->getBox();
++
++  odb::dbInst* macro3 = makeCell("BLOCK1",
++                                 "macro3",
++                                 {kCoreX, macro1_box.yMax()},
++                                 odb::dbPlacementStatus::FIRM);
++  ASSERT_NE(macro3, nullptr);
++  const odb::Rect macro3_box = macro3->getBBox()->getBox();
++
++  // Cell inside macro1 near macro2; open space is above macro2.
++  odb::dbInst* buf = makeCell(
++      "BUF_X1",
++      "buf",
++      {macro1_box.xMax() - 2 * kSiteWidth, macro1_box.yMax() - 2 * kRowHeight},
++      odb::dbPlacementStatus::PLACED);
++  ASSERT_NE(buf, nullptr);
++  ASSERT_TRUE(buf->getBBox()->getBox().overlaps(macro1_box));
++
++  dp_.roughLegalizeCell(buf);
++
++  const odb::Rect moved_box = buf->getBBox()->getBox();
++  EXPECT_FALSE(moved_box.overlaps(macro1_box));
++  EXPECT_FALSE(moved_box.overlaps(macro2_box));
++  EXPECT_FALSE(moved_box.overlaps(macro3_box));
++}
++
++TEST_F(CheckPlacementTest, RoughLegalizeCellFromDieMarginMovesOffEdgeMacro)
++{
++  // Macro on the core's bottom edge; the cell starts in the die margin
++  // directly below it, so clamping it into the core lands it on the macro.
++  odb::dbInst* macro = makeCell("BLOCK1",
++                                "macro",
++                                {kCoreX + 10 * kSiteWidth, kCoreY},
++                                odb::dbPlacementStatus::FIRM);
++  ASSERT_NE(macro, nullptr);
++  const odb::Rect macro_box = macro->getBBox()->getBox();
++
++  odb::dbInst* buf = makeCell("BUF_X1",
++                              "buf",
++                              {macro_box.xMin() + 2 * kSiteWidth, 0},
++                              odb::dbPlacementStatus::PLACED);
++  ASSERT_NE(buf, nullptr);
++  ASSERT_LE(buf->getBBox()->getBox().yMax(), kCoreY);
++
++  dp_.roughLegalizeCell(buf);
++
++  EXPECT_FALSE(buf->getBBox()->getBox().overlaps(macro_box));
++}
++
+ namespace {
+ 
+ // Higher routing layers isolate supply-via checks from legacy pin blockages.
+diff --git a/openroad/rsz/src/Resizer.cc b/openroad/rsz/src/Resizer.cc
+index 9102b0b66d143b94f2fe4fd8390787d3879e6f1f..1e97c36efd90d1567e8ca785703d23a82ecc0257 100644
+--- a/openroad/rsz/src/Resizer.cc
++++ b/openroad/rsz/src/Resizer.cc
+@@ -3571,7 +3571,7 @@ bool Resizer::replaceCell(sta::Instance* inst,
+ 
+     // Legalize the position of the instance in case it leaves the die
+     if (shouldLegalize()) {
+-      opendp_->legalCellPos(db_network_->staToDb(inst));
++      opendp_->roughLegalizeCell(db_network_->staToDb(inst));
+     }
+     return true;
+   }
+@@ -7570,7 +7570,7 @@ sta::Instance* Resizer::makeInstance(sta::LibertyCell* cell,
+   setLocation(db_inst, loc);
+   // Legalize the position of the instance in case it leaves the die
+   if (shouldLegalize()) {
+-    opendp_->legalCellPos(db_inst);
++    opendp_->roughLegalizeCell(db_inst);
+   }
+   designAreaIncr(area(db_inst->getMaster()));
+   return inst;
+@@ -7586,7 +7586,7 @@ void Resizer::insertBufferPostProcess(dbInst* buffer_inst)
+ 
+     // Legalize the cell position for accurate parasitic estimation
+     if (shouldLegalize()) {
+-      opendp_->legalCellPos(buffer_inst);
++      opendp_->roughLegalizeCell(buffer_inst);
+     }
+   }
+ 

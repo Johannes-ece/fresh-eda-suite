@@ -1,0 +1,97 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:26:48 +0000
+Subject: [PATCH] cts: number clock tree levels through gaters without a tree
+ of their own
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The levels used by -apply_ndr are meant to be counted from the root of the
+whole clock tree. The walk stopped at a clock net that belongs to no tree,
+such as the output of a gater with a single load. Every tree behind such a
+net was then numbered from level 0, so small trees deep in the clock took the
+double spacing rule as if they were root trunks, also with root_only.
+
+Follow clock nets that are in no tree and carry the level on to the trees
+behind them. The child nets are now also visited in net id order, not in
+pointer order, so levels do not depend on memory addresses where clock paths
+meet again.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/cts/src/TritonCTS.cpp b/openroad/cts/src/TritonCTS.cpp
+index d993790..2737448 100644
+--- a/openroad/cts/src/TritonCTS.cpp
++++ b/openroad/cts/src/TritonCTS.cpp
+@@ -2177,6 +2177,40 @@ std::vector<TritonCTS::ClockTreeLevels> TritonCTS::computeClockTreeLevels()
+     });
+   }
+ 
++  // Clock tree nets one step below 'net'.  A gater whose fanout was too small
++  // for a tree of its own drives a clock net that is in no tree.  The clock
++  // goes on through it, so look behind it instead of ending the tree there.
++  auto findChildNets = [&](odb::dbNet* net) {
++    odb::PtrSet<odb::dbNet> childNets;
++    odb::PtrSet<odb::dbNet> passedNets;
++    std::vector<odb::dbNet*> pending = {net};
++    while (!pending.empty()) {
++      odb::dbNet* drivingNet = pending.back();
++      pending.pop_back();
++      for (odb::dbITerm* iterm : drivingNet->getITerms()) {
++        if (!iterm->isInputSignal()) {
++          continue;
++        }
++        for (odb::dbITerm* outTerm : iterm->getInst()->getITerms()) {
++          if (!outTerm->isOutputSignal()) {
++            continue;
++          }
++          odb::dbNet* outNet = outTerm->getNet();
++          if (outNet == nullptr) {
++            continue;
++          }
++          if (treeNets.contains(outNet)) {
++            childNets.insert(outNet);
++          } else if (staClockNets_.contains(outNet)
++                     && passedNets.insert(outNet).second) {
++            pending.push_back(outNet);
++          }
++        }
++      }
++    }
++    return childNets;
++  };
++
+   std::vector<ClockTreeLevels> trees;
+   std::unordered_set<odb::dbNet*> visited;
+ 
+@@ -2196,26 +2230,10 @@ std::vector<TritonCTS::ClockTreeLevels> TritonCTS::computeClockTreeLevels()
+       queue.pop_front();
+       netLevels.emplace_back(net, level);
+ 
+-      // Collect the nets one step below this one, still inside the clock tree.
+-      std::unordered_set<odb::dbNet*> childNets;
+-      for (odb::dbITerm* iterm : net->getITerms()) {
+-        if (!iterm->isInputSignal()) {
+-          continue;
+-        }
+-        for (odb::dbITerm* outTerm : iterm->getInst()->getITerms()) {
+-          if (!outTerm->isOutputSignal()) {
+-            continue;
+-          }
+-          odb::dbNet* outNet = outTerm->getNet();
+-          if (outNet == nullptr || !treeNets.contains(outNet)) {
+-            // Not part of a clock tree built by CTS: a sink, or a gater whose
+-            // fanin was too small for a tree of its own.
+-            continue;
+-          }
+-          if (subTreeRoots.contains(outNet)) {
+-            feedsSubTree.insert(net);
+-          }
+-          childNets.insert(outNet);
++      const odb::PtrSet<odb::dbNet> childNets = findChildNets(net);
++      for (odb::dbNet* childNet : childNets) {
++        if (subTreeRoots.contains(childNet)) {
++          feedsSubTree.insert(net);
+         }
+       }
+ 

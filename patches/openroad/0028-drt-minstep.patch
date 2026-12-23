@@ -1,0 +1,334 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:07:14 +0000
+Subject: [PATCH] drc: LEF58 MINSTEP with NOADJACENTEOL and two adjacent
+ lengths
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+The checker flagged a step next to an end-of-line edge although
+NOADJACENTEOL with MINADJACENTLENGTH allows it at the threshold, and it
+ignored the second value of a two-value MINADJACENTLENGTH, which the
+parser did not copy. Both are fixed, with unit tests.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/drc/src/gc/FlexGC_main.cpp b/openroad/drc/src/gc/FlexGC_main.cpp
+index df09953f3264f8e32eeaecdbab02b22f748f4d27..9491faf0fc38245d8c08bcb482ecacce6de23a64 100644
+--- a/openroad/drc/src/gc/FlexGC_main.cpp
++++ b/openroad/drc/src/gc/FlexGC_main.cpp
+@@ -1855,19 +1855,36 @@ void FlexGCWorker::Impl::checkMetalShape_lef58MinStep_minAdjLength(
+     bool violating = false;
+     auto nextEdge = startEdge->getNextEdge();
+     auto prevEdge = startEdge->getPrevEdge();
+-    if (gtl::length(*(nextEdge)) < con->getMinAdjacentLength()
+-        || gtl::length(*(prevEdge)) < con->getMinAdjacentLength()) {
+-      violating = true;
+-    }
++    const frCoord nextLen = gtl::length(*nextEdge);
++    const frCoord prevLen = gtl::length(*prevEdge);
+     if (con->getNoAdjEol() > -1) {
+-      if (nextEdge->getLowCorner()->getType() == frCornerTypeEnum::CONVEX
+-          && nextEdge->getHighCorner()->getType() == frCornerTypeEnum::CONVEX
+-          && gtl::length(*(nextEdge)) < con->getNoAdjEol()) {
++      auto isEolEdge = [&](gcSegment* edge) {
++        return edge->getLowCorner()->getType() == frCornerTypeEnum::CONVEX
++               && edge->getHighCorner()->getType() == frCornerTypeEnum::CONVEX
++               && gtl::length(*edge) < con->getNoAdjEol();
++      };
++      if (isEolEdge(nextEdge)
++          && startEdge->getLowCorner()->getType() == frCornerTypeEnum::CONCAVE
++          && prevLen > con->getMinAdjacentLength()) {
++        violating = true;
++      }
++      if (isEolEdge(prevEdge)
++          && startEdge->getHighCorner()->getType() == frCornerTypeEnum::CONCAVE
++          && nextLen > con->getMinAdjacentLength()) {
+         violating = true;
+       }
+-      if (prevEdge->getLowCorner()->getType() == frCornerTypeEnum::CONVEX
+-          && prevEdge->getHighCorner()->getType() == frCornerTypeEnum::CONVEX
+-          && gtl::length(*(prevEdge)) < con->getNoAdjEol()) {
++    } else if (con->hasMinAdjacentLength2()) {
++      const frCoord reqMax
++          = std::max(con->getMinAdjacentLength(), con->getMinAdjacentLength2());
++      const frCoord reqMin
++          = std::min(con->getMinAdjacentLength(), con->getMinAdjacentLength2());
++      if (std::max(prevLen, nextLen) < reqMax
++          || std::min(prevLen, nextLen) < reqMin) {
++        violating = true;
++      }
++    } else {
++      if (nextLen < con->getMinAdjacentLength()
++          || prevLen < con->getMinAdjacentLength()) {
+         violating = true;
+       }
+     }
+diff --git a/openroad/drt/src/db/tech/frConstraint.h b/openroad/drt/src/db/tech/frConstraint.h
+index de7d2754f669bf8041754d8c682e5457cf3c9fe1..8390830653e2833cb32c458c5b633836e9a2619f 100644
+--- a/openroad/drt/src/db/tech/frConstraint.h
++++ b/openroad/drt/src/db/tech/frConstraint.h
+@@ -183,6 +183,8 @@ class frLef58MinStepConstraint : public frConstraint
+   int getMaxEdges() const { return maxEdges_; }
+   bool hasMinAdjacentLength() const { return (minAdjLength_ != -1); }
+   frCoord getMinAdjacentLength() const { return minAdjLength_; }
++  bool hasMinAdjacentLength2() const { return (minAdjLength2_ != -1); }
++  frCoord getMinAdjacentLength2() const { return minAdjLength2_; }
+   bool hasEolWidth() const { return (eolWidth_ != -1); }
+   frCoord getEolWidth() const { return eolWidth_; }
+   frCoord getNoAdjEol() const { return noAdjEol_; }
+@@ -192,6 +194,7 @@ class frLef58MinStepConstraint : public frConstraint
+   void setMinStepLength(frCoord in) { minStepLength_ = in; }
+   void setMaxEdges(int in) { maxEdges_ = in; }
+   void setMinAdjacentLength(frCoord in) { minAdjLength_ = in; }
++  void setMinAdjacentLength2(frCoord in) { minAdjLength2_ = in; }
+   void setEolWidth(frCoord in) { eolWidth_ = in; }
+ 
+   frConstraintTypeEnum typeId() const override
+diff --git a/openroad/drt/src/io/io.cpp b/openroad/drt/src/io/io.cpp
+index 5bb46f600b47b450c72a5f5d6651c2dc7b9c8c8f..26baf1f0036b43a76c50d470cd78eeee36b2c6e7 100644
+--- a/openroad/drt/src/io/io.cpp
++++ b/openroad/drt/src/io/io.cpp
+@@ -1718,6 +1718,8 @@ void io::Parser::setRoutingLayerProperties(odb::dbTechLayer* layer,
+     con->setMaxEdges(rule->isMaxEdgesValid() ? rule->getMaxEdges() : -1);
+     con->setMinAdjacentLength(
+         rule->isMinAdjLength1Valid() ? rule->getMinAdjLength1() : -1);
++    con->setMinAdjacentLength2(
++        rule->isMinAdjLength2Valid() ? rule->getMinAdjLength2() : -1);
+     con->setNoAdjEol(rule->isNoAdjacentEol() ? rule->getEolWidth() : -1);
+     con->setEolWidth(rule->isNoBetweenEol() ? rule->getEolWidth() : -1);
+     con->setExceptRectangle(rule->isExceptRectangle());
+diff --git a/openroad/drt/test/gcTest.cpp b/openroad/drt/test/gcTest.cpp
+index ad4b16e581c7773b7940a84b9d2a0e0f5aaea850..b2ead0bbff8d566607eff5f49d5e2ee01402f537 100644
+--- a/openroad/drt/test/gcTest.cpp
++++ b/openroad/drt/test/gcTest.cpp
+@@ -834,6 +834,154 @@ TEST_F(GCFixture, min_step_enforced_with_ignore_rect)
+   EXPECT_EQ(worker.getMarkers().size(), 1);
+ }
+ 
++// NOADJACENTEOL with MINADJACENTLENGTH skips a pure rectangle because no
++// concave corner is adjacent to the step edge.
++TEST_F(GCFixture, min_step58_noadj_eol_rect_clean)
++{
++  auto con = makeMinStep58Constraint(2);
++  con->setMinStepLength(240);
++  con->setMinAdjacentLength(120);
++  con->setNoAdjEol(200);
++  con->setMaxEdges(1);
++
++  frNet* n1 = makeNet("n1");
++  makePathseg(n1, 2, {0, 0}, {150, 0});
++
++  runGC();
++
++  EXPECT_TRUE(worker.getMarkers().empty());
++}
++
++// Verify NOADJACENTEOL with MINADJACENTLENGTH when the next edge is EOL.
++TEST_F(GCFixture, min_step58_noadj_eol_concave_boundary)
++{
++  auto con = makeMinStep58Constraint(2);
++  con->setMinStepLength(240);
++  con->setMinAdjacentLength(120);
++  con->setNoAdjEol(200);
++  con->setMaxEdges(1);
++
++  frNet* n1 = makeNet("n1");
++  // Step (100,100)-(100,150) is 50 long with an EOL top of 100 and a concave
++  // neighbor of 120, which equals the threshold and passes.
++  makePathseg(n1, 2, {0, 0}, {220, 0}, 200);
++  makePathseg(n1, 2, {50, 0}, {50, 150}, 100);
++  runGC();
++  EXPECT_TRUE(worker.getMarkers().empty());
++
++  // Extending the right end by 10 makes the concave neighbor 130, which flags.
++  makePathseg(n1, 2, {220, 0}, {230, 0}, 200);
++  runGC();
++  ASSERT_EQ(worker.getMarkers().size(), 1);
++  EXPECT_EQ(worker.getMarkers()[0]->getConstraint()->typeId(),
++            frConstraintTypeEnum::frcLef58MinStepConstraint);
++}
++
++// Verify NOADJACENTEOL with MINADJACENTLENGTH when the previous edge is EOL.
++TEST_F(GCFixture, min_step58_noadj_eol_prev_concave_boundary)
++{
++  auto con = makeMinStep58Constraint(2);
++  con->setMinStepLength(240);
++  con->setMinAdjacentLength(120);
++  con->setNoAdjEol(200);
++  con->setMaxEdges(1);
++
++  frNet* n1 = makeNet("n1");
++  // Step (120,150)-(120,100) is 50 long with a previous EOL top of 100 and a
++  // concave next neighbor of 120, which equals the threshold and passes.
++  makePathseg(n1, 2, {0, 0}, {220, 0}, 200);
++  makePathseg(n1, 2, {170, 0}, {170, 150}, 100);
++  runGC();
++  EXPECT_TRUE(worker.getMarkers().empty());
++
++  // Extending the left end by 10 makes the concave neighbor 130, which flags.
++  makePathseg(n1, 2, {-10, 0}, {0, 0}, 200);
++  runGC();
++  ASSERT_EQ(worker.getMarkers().size(), 1);
++  EXPECT_EQ(worker.getMarkers()[0]->getConstraint()->typeId(),
++            frConstraintTypeEnum::frcLef58MinStepConstraint);
++}
++
++// Single-value MINADJACENTLENGTH without NOADJACENTEOL still flags short
++// adjacent edges.
++TEST_F(GCFixture, min_step58_minadjlength_single_flags)
++{
++  auto con = makeMinStep58Constraint(2);
++  con->setMinStepLength(240);
++  con->setMinAdjacentLength(200);
++  con->setMaxEdges(1);
++
++  frNet* n1 = makeNet("n1");
++  makePathseg(n1, 2, {0, 0}, {150, 0}, 100);
++  runGC();
++  ASSERT_FALSE(worker.getMarkers().empty());
++  EXPECT_EQ(worker.getMarkers()[0]->getConstraint()->typeId(),
++            frConstraintTypeEnum::frcLef58MinStepConstraint);
++}
++
++// Two-value MINADJACENTLENGTH requires one neighbor >= max(d1, d2) and the
++// other >= min(d1, d2), regardless of argument order.
++TEST_F(GCFixture, min_step58_minadjlength2)
++{
++  auto con = makeMinStep58Constraint(2);
++  con->setMinStepLength(300);
++  con->setMinAdjacentLength(150);
++  con->setMinAdjacentLength2(350);
++  con->setMaxEdges(1);
++
++  frNet* n1 = makeNet("n1");
++  // Inner step of length 200 has neighbors (350, 150) and top of length 150 has
++  // (200, 500). Both pairs meet the exact thresholds.
++  makePathseg(n1, 2, {0, 0}, {500, 0}, 300);
++  makePathseg(n1, 2, {75, 0}, {75, 350}, 150);
++
++  runGC();
++  EXPECT_TRUE(worker.getMarkers().empty());
++
++  con->setMinAdjacentLength(350);
++  con->setMinAdjacentLength2(150);
++  runGC();
++  EXPECT_TRUE(worker.getMarkers().empty());
++}
++
++TEST_F(GCFixture, min_step58_minadjlength2_violation_min)
++{
++  auto con = makeMinStep58Constraint(2);
++  con->setMinStepLength(300);
++  con->setMinAdjacentLength(350);
++  con->setMinAdjacentLength2(150);
++  con->setMaxEdges(1);
++
++  frNet* n1 = makeNet("n1");
++  // Inner step of length 200 has neighbors (440, 100), so 100 < 150 flags.
++  makePathseg(n1, 2, {0, 0}, {540, 0}, 300);
++  makePathseg(n1, 2, {50, 0}, {50, 350}, 100);
++
++  runGC();
++  ASSERT_FALSE(worker.getMarkers().empty());
++  EXPECT_EQ(worker.getMarkers()[0]->getConstraint()->typeId(),
++            frConstraintTypeEnum::frcLef58MinStepConstraint);
++}
++
++TEST_F(GCFixture, min_step58_minadjlength2_violation_max)
++{
++  auto con = makeMinStep58Constraint(2);
++  con->setMinStepLength(300);
++  con->setMinAdjacentLength(350);
++  con->setMinAdjacentLength2(150);
++  con->setMaxEdges(1);
++
++  frNet* n1 = makeNet("n1");
++  // Inner step of length 200 has neighbors (340, 160), so 340 < 350 flags.
++  makePathseg(n1, 2, {0, 0}, {500, 0}, 300);
++  makePathseg(n1, 2, {80, 0}, {80, 350}, 160);
++
++  runGC();
++  ASSERT_FALSE(worker.getMarkers().empty());
++  EXPECT_EQ(worker.getMarkers()[0]->getConstraint()->typeId(),
++            frConstraintTypeEnum::frcLef58MinStepConstraint);
++}
++
+ // Check for a lef58 rect only violation.  The markers are
+ // the concave corners expanded by min-width and intersected
+ // with the metal shapes.
+diff --git a/openroad/drt/test/parserTest.cpp b/openroad/drt/test/parserTest.cpp
+index 2c6d1a4e59bfb04cc757e404226764fa5dfaa858..abefba99ae5b5c585eed62f916ec56031970e8a1 100644
+--- a/openroad/drt/test/parserTest.cpp
++++ b/openroad/drt/test/parserTest.cpp
+@@ -4,11 +4,16 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "db/obj/frBlock.h"
+ #include "db/obj/frShape.h"
+ #include "db/obj/frVia.h"
++#include "db/tech/frConstraint.h"
++#include "db/tech/frLayer.h"
++#include "db/tech/frTechObject.h"
+ #include "drt-global.h"
+ #include "fixture.h"
+ #include "frBaseTypes.h"
++#include "frDesign.h"
+ #include "gtest/gtest.h"
+ #include "io/io.h"
+ #include "odb/db.h"
+@@ -246,5 +251,53 @@ TEST_F(NdrSafeDistTest, ViaOnANetSetsTheOverhang)
+   EXPECT_GE(router_cfg->getDrcDist(kM3), 300);
+ }
+ 
++TEST_F(Fixture, MinStep58CopiesSecondAdjacentLength)
++{
++  odb::dbDatabase* db = db_tech->getDb();
++  odb::dbBlock* block
++      = odb::dbBlock::create(odb::dbChip::create(db, db_tech), "top");
++  block->setMinRoutingLayer(1);
++  block->setMaxRoutingLayer(1);
++  db_tech->setManufacturingGrid(10);
++  odb::dbTechLayer* m1 = db_tech->findLayer("m1");
++  ASSERT_NE(m1, nullptr);
++  m1->setWidth(100);
++  m1->setMinWidth(100);
++  auto* rule = odb::dbTechLayerMinStepRule::create(m1);
++  rule->setMinStepLength(180);
++  rule->setMinAdjLength1(220);
++  rule->setMinAdjLength1Valid(true);
++  rule->setMinAdjLength2(40);
++  rule->setMinAdjLength2Valid(true);
++  auto* rule_no_adj2 = odb::dbTechLayerMinStepRule::create(m1);
++  rule_no_adj2->setMinStepLength(180);
++  rule_no_adj2->setMinAdjLength1(220);
++  rule_no_adj2->setMinAdjLength1Valid(true);
++  rule_no_adj2->setMinAdjLength2(40);
++  rule_no_adj2->setMinAdjLength2Valid(false);
++
++  frDesign parsed_design(logger.get(), router_cfg.get());
++  parsed_design.setTopBlock(std::make_unique<frBlock>("top"));
++  io::Parser parser(db, &parsed_design, logger.get(), router_cfg.get());
++  parser.readTechAndLibs(db);
++
++  frLayer* fr_m1 = parsed_design.getTech()->getLayer("m1");
++  ASSERT_NE(fr_m1, nullptr);
++  ASSERT_EQ(fr_m1->getLef58MinStepConstraints().size(), 2);
++  bool saw_adj2 = false;
++  bool saw_no_adj2 = false;
++  for (const auto* con : fr_m1->getLef58MinStepConstraints()) {
++    if (con->hasMinAdjacentLength2()) {
++      EXPECT_EQ(con->getMinAdjacentLength2(), 40);
++      saw_adj2 = true;
++    } else {
++      EXPECT_EQ(con->getMinAdjacentLength2(), -1);
++      saw_no_adj2 = true;
++    }
++  }
++  EXPECT_TRUE(saw_adj2);
++  EXPECT_TRUE(saw_no_adj2);
++}
++
+ }  // namespace
+ }  // namespace drt

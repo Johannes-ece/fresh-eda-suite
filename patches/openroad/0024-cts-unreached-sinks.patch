@@ -1,0 +1,134 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:22:38 +0000
+Subject: [PATCH] cts: skip sinks the balanced clock does not reach
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+Latency balancing took an arrival for every sink, also for one that the
+clock being balanced does not reach (for example because another clock
+is defined in between). Such sinks are now left out of the averages.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/cts/src/LatencyBalancer.cpp b/openroad/cts/src/LatencyBalancer.cpp
+index c2aa0a8..e446029 100644
+--- a/openroad/cts/src/LatencyBalancer.cpp
++++ b/openroad/cts/src/LatencyBalancer.cpp
+@@ -256,9 +256,12 @@ void LatencyBalancer::buildGraph(odb::dbNet* clkInputNet)
+         if (!useful_skew_
+             && inst2builder_.find(sinkName) != inst2builder_.end()) {
+           auto builder = inst2builder_[sinkName];
+-          float builerAvgArrival = computeAveSinkArrivals(builder);
+-          worseDelay_ = std::max(worseDelay_, builerAvgArrival);
+-          graph_[sinkId].arrival = builerAvgArrival;
++          const std::optional<float> builderAvgArrival
++              = computeAveSinkArrivals(builder);
++          if (builderAvgArrival.has_value()) {
++            worseDelay_ = std::max(worseDelay_, *builderAvgArrival);
++            graph_[sinkId].arrival = *builderAvgArrival;
++          }
+           continue;
+         }
+ 
+@@ -275,8 +278,14 @@ void LatencyBalancer::buildGraph(odb::dbNet* clkInputNet)
+           sta::Pin* pin = network_->dbToSta(sinkIterm);
+           if (pin) {
+             sta::Vertex* sinkVertex = timingGraph_->pinDrvrVertex(pin);
+-            float arrival
++            const std::optional<float> clkArrival
+                 = getVertexClkArrival(sinkVertex, clkInputNet, sinkIterm);
++            if (!clkArrival.has_value()) {
++              // The clock being balanced does not reach this sink, for
++              // example because another clock is defined in between.
++              continue;
++            }
++            const float arrival = *clkArrival;
+             float insDelay = 0.0;
+             sta::LibertyCell* libCell
+                 = network_->libertyCell(network_->dbToSta(sinkInst));
+@@ -328,12 +337,12 @@ odb::dbITerm* LatencyBalancer::getFirstInput(odb::dbInst* inst) const
+   return nullptr;
+ }
+ 
+-float LatencyBalancer::getVertexClkArrival(sta::Vertex* sinkVertex,
+-                                           odb::dbNet* topNet,
+-                                           odb::dbITerm* iterm)
++std::optional<float> LatencyBalancer::getVertexClkArrival(
++    sta::Vertex* sinkVertex,
++    odb::dbNet* topNet,
++    odb::dbITerm* iterm)
+ {
+   sta::VertexPathIterator pathIter(sinkVertex, openSta_);
+-  float clkPathArrival = 0.0;
+   while (pathIter.hasNext()) {
+     sta::Path* path = pathIter.next();
+     const sta::ClockEdge* clockEdge = path->clkEdge(openSta_);
+@@ -369,16 +378,16 @@ float LatencyBalancer::getVertexClkArrival(sta::Vertex* sinkVertex,
+         pathStartNet = port->getNet();
+       }
+       if (pathStartNet == topNet) {
+-        clkPathArrival = path->arrival();
+-        return clkPathArrival;
++        return static_cast<float>(path->arrival());
+       }
+     }
+   }
+   logger_->warn(CTS, 179, "No paths found for pin {}.", iterm->getName());
+-  return clkPathArrival;
++  return std::nullopt;
+ }
+ 
+-float LatencyBalancer::computeAveSinkArrivals(TreeBuilder* builder)
++std::optional<float> LatencyBalancer::computeAveSinkArrivals(
++    TreeBuilder* builder)
+ {
+   Clock clock = builder->getClock();
+   odb::dbNet* topInputClockNet = builder->getTopInputNet();
+@@ -389,10 +398,10 @@ float LatencyBalancer::computeAveSinkArrivals(TreeBuilder* builder)
+     odb::dbITerm* iterm = sink.getDbInputPin();
+     computeSinkArrivalRecur(topInputClockNet, iterm, sumArrivals, numSinks);
+   });
+-  float aveArrival = 0.0;
+-  if (numSinks) {
+-    aveArrival = sumArrivals / (float) numSinks;
++  if (numSinks == 0) {
++    return std::nullopt;
+   }
++  const float aveArrival = sumArrivals / (float) numSinks;
+   builder->setAveSinkArrival(aveArrival);
+   debugPrint(logger_,
+              CTS,
+@@ -420,7 +429,12 @@ void LatencyBalancer::computeSinkArrivalRecur(odb::dbNet* topClokcNet,
+         sta::Pin* pin = network_->dbToSta(iterm);
+         if (pin) {
+           sta::Vertex* sinkVertex = timingGraph_->pinDrvrVertex(pin);
+-          float arrival = getVertexClkArrival(sinkVertex, topClokcNet, iterm);
++          const std::optional<float> clkArrival
++              = getVertexClkArrival(sinkVertex, topClokcNet, iterm);
++          if (!clkArrival.has_value()) {
++            return;
++          }
++          const float arrival = *clkArrival;
+           // add insertion delay
+           float insDelay = 0.0;
+           sta::LibertyCell* libCell
+diff --git a/openroad/cts/src/LatencyBalancer.h b/openroad/cts/src/LatencyBalancer.h
+index 1579091..5428992 100644
+--- a/openroad/cts/src/LatencyBalancer.h
++++ b/openroad/cts/src/LatencyBalancer.h
+@@ -99,10 +99,10 @@ class LatencyBalancer
+                                  double& wireCap);
+   void buildGraph(odb::dbNet* clkInputNet);
+   odb::dbITerm* getFirstInput(odb::dbInst* inst) const;
+-  float getVertexClkArrival(sta::Vertex* sinkVertex,
+-                            odb::dbNet* topNet,
+-                            odb::dbITerm* iterm);
+-  float computeAveSinkArrivals(TreeBuilder* builder);
++  std::optional<float> getVertexClkArrival(sta::Vertex* sinkVertex,
++                                           odb::dbNet* topNet,
++                                           odb::dbITerm* iterm);
++  std::optional<float> computeAveSinkArrivals(TreeBuilder* builder);
+   void computeSinkArrivalRecur(odb::dbNet* topClokcNet,
+                                odb::dbITerm* iterm,
+                                float& sumArrivals,

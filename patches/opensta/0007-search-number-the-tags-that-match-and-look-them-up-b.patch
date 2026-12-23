@@ -1,0 +1,877 @@
+From c0aafa321ba8aa48f96462255096b166b5c64fe4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:41:53 +0000
+Subject: [PATCH] search: number the tags that match and look them up by number
+Upstream-PR: none
+Patch-Branch: https://github.com/Johannes-ece/OpenSTA/tree/claude/build-sta3
+
+Tag groups and their builders found a path by hashing or comparing the
+fields of its tag. Give each tag a number when it is made, equal for
+exactly the tags that Tag::matchCmp calls equal, and look paths up by it
+in a small open addressing table that is cleared in constant time.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt             |   1 +
+ include/sta/Search.hh      |   1 +
+ include/sta/SearchClass.hh |   3 +
+ search/Search.cc           |  20 +++--
+ search/Tag.cc              |   8 ++
+ search/Tag.hh              |  11 +++
+ search/TagGroup.cc         | 127 ++++++++++----------------
+ search/TagGroup.hh         |  52 ++++-------
+ search/TagMatchId.cc       | 178 +++++++++++++++++++++++++++++++++++++
+ search/TagMatchId.hh       | 111 +++++++++++++++++++++++
+ 10 files changed, 387 insertions(+), 125 deletions(-)
+ create mode 100644 search/TagMatchId.cc
+ create mode 100644 search/TagMatchId.hh
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c9c6e1085..539d4a385 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -217,6 +217,7 @@ set(STA_SOURCE
+   search/StaState.cc
+   search/Tag.cc
+   search/TagGroup.cc
++  search/TagMatchId.cc
+   search/VertexVisitor.cc
+   search/VisitPathEnds.cc
+   search/WorstSlack.cc
+diff --git a/include/sta/Search.hh b/include/sta/Search.hh
+index eee54897b..ff7486091 100644
+--- a/include/sta/Search.hh
++++ b/include/sta/Search.hh
+@@ -647,6 +647,7 @@ protected:
+   std::atomic<Tag **> tags_;
+   // Use pointer to tag set so Tag.hh does not need to be included.
+   TagSet *tag_set_;
++  TagMatchIds *tag_match_ids_;
+   std::vector<Tag **> tags_prev_;
+   TagIndex tag_next_{0};
+   // OpenROAD fork: tag_next_ recorded after the last full arrival search.
+diff --git a/include/sta/SearchClass.hh b/include/sta/SearchClass.hh
+index c47ccf1bc..a56d90f43 100644
+--- a/include/sta/SearchClass.hh
++++ b/include/sta/SearchClass.hh
+@@ -24,6 +24,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <functional>
+ #include <limits>
+ #include <map>
+@@ -48,6 +49,7 @@ class PathGroup;
+ class Tag;
+ class TagIndexLess;
+ class TagMatchLess;
++class TagMatchIds;
+ class TagLess;
+ class TagHash;
+ class TagEqual;
+@@ -106,6 +108,7 @@ protected:
+ 
+ using PathAPIndex = int;
+ using TagIndex = uint32_t;
++using TagMatchId = uint32_t;
+ using TagSeq = std::vector<Tag*>;
+ using PathEndSeq = std::vector<PathEnd*>;
+ using ArrivalSeq = std::vector<Arrival>;
+diff --git a/search/Search.cc b/search/Search.cc
+index 9bc9c42b6..5e6531b95 100644
+--- a/search/Search.cc
++++ b/search/Search.cc
+@@ -74,6 +74,7 @@
+ #include "StringUtil.hh"
+ #include "Tag.hh"
+ #include "TagGroup.hh"
++#include "TagMatchId.hh"
+ #include "TimingArc.hh"
+ #include "TimingRole.hh"
+ #include "Variables.hh"
+@@ -245,6 +246,7 @@ Search::Search(StaState *sta) :
+   tag_set_(new TagSet(tag_capacity_,
+                       TagHash(this),
+                       TagEqual(this))),
++  tag_match_ids_(new TagMatchIds),
+   tag_group_capacity_(tag_capacity_),
+   tag_groups_(new TagGroup *[tag_group_capacity_]),
+   pending_arrivals_(graph_),
+@@ -277,6 +279,7 @@ Search::~Search()
+   deletePaths();
+   deleteTags();
+   delete tag_set_;
++  delete tag_match_ids_;
+   delete clk_info_set_;
+   delete[] tags_;
+   delete[] tag_groups_;
+@@ -369,6 +372,7 @@ Search::deleteTags()
+   tag_next_ = 0;
+   // OpenROAD fork: reset baseline with tag table.
+   full_search_tag_next_ = 0;
++  tag_match_ids_->clear();
+   deleteContents(tag_set_);
+ 
+   deleteContents(clk_info_set_);
+@@ -1453,16 +1457,16 @@ void
+ ArrivalVisitor::pruneCrprArrivals()
+ {
+   CheckCrpr *crpr = search_->checkCrpr();
+-  BldrPathIndexMap &path_index_map = tag_bldr_->pathIndexMap();
+   // Most tags compare with the same no-crpr path, so the last maxCrpr is
+   // reused. Clock pin arrivals do not change in this loop.
+   const ClkInfo *max_crpr_clk_info = nullptr;
+   Arrival max_crpr = 0.0;
+-  for (auto path_itr = path_index_map.cbegin(); path_itr != path_index_map.cend();) {
+-    Tag *tag = path_itr->first;
+-    size_t path_index = path_itr->second;
++  const size_t path_index_count = tag_bldr_->pathIndexCount();
++  for (size_t path_index = 0; path_index < path_index_count; path_index++) {
++    Tag *tag = tag_bldr_->pathTag(path_index);
++    if (tag == nullptr)
++      continue;
+     const ClkInfo *clk_info = tag->clkInfo();
+-    bool deleted_tag = false;
+     if (!tag->isClock()
+         && clk_info->hasCrprClkPin()) {
+       Path *path_no_crpr = tag_bldr_no_crpr_->tagMatchPath(tag);
+@@ -1490,13 +1494,10 @@ ArrivalVisitor::pruneCrprArrivals()
+             && clk_info_no_crpr->crprClkMinMax(this) == clk_info->crprClkMinMax(this)) {
+           debugPrint(debug_, "search", 3, "  pruned {}",
+                      tag->to_string(this));
+-          path_itr = path_index_map.erase(path_itr);
+-          deleted_tag = true;
++          tag_bldr_->erasePath(path_index);
+         }
+       }
+     }
+-    if (!deleted_tag)
+-      path_itr++;
+   }
+ }
+ 
+@@ -3248,6 +3249,7 @@ Search::findTag(Scene *scene,
+       Tag *tag1 = new Tag(scene, tag_index, rf1, min_max, clk_info, is_clk,
+                           input_delay, is_segment_start, new_states, true);
+       own_states = false;
++      tag_match_ids_->setMatchIds(tag1, this);
+       // Make sure tag can be indexed in tags_ before it is visible to
+       // other threads via tag_set_.
+       tags_[tagsTableRfIndex(tag_index, rf1)] = tag1;
+diff --git a/search/Tag.cc b/search/Tag.cc
+index 6755e5d44..5ea32425b 100644
+--- a/search/Tag.cc
++++ b/search/Tag.cc
+@@ -240,6 +240,14 @@ Tag::genClkSrcPathClk() const
+   return nullptr;
+ }
+ 
++void
++Tag::setMatchIds(TagMatchId no_crpr_id,
++                 TagMatchId crpr_id)
++{
++  match_ids_[0] = no_crpr_id;
++  match_ids_[1] = crpr_id;
++}
++
+ void
+ Tag::findHash()
+ {
+diff --git a/search/Tag.hh b/search/Tag.hh
+index 006e88656..2cc01aac9 100644
+--- a/search/Tag.hh
++++ b/search/Tag.hh
+@@ -94,6 +94,15 @@ public:
+   size_t matchHash(bool match_crpr_clk_pin,
+                    const StaState *sta) const;
+ 
++  // Tags have the same match id exactly when matchCmp returns zero.
++  // Set for the tags that Search::findTag makes.
++  TagMatchId matchId(bool match_crpr_clk_pin) const
++  {
++    return match_ids_[match_crpr_clk_pin];
++  }
++  void setMatchIds(TagMatchId no_crpr_id,
++                   TagMatchId crpr_id);
++
+   static int cmp(const Tag *tag1,
+                  const Tag *tag2,
+                  const StaState *sta);
+@@ -136,6 +145,8 @@ private:
+   ExceptionStateSet *states_;
+   size_t hash_;
+   size_t match_hash_;
++  // Without and with matching the CRPR clock pin.
++  TagMatchId match_ids_[2] {0, 0};
+   TagIndex index_;
+   bool is_clk_:1;
+   bool is_filter_:1 {false};
+diff --git a/search/TagGroup.cc b/search/TagGroup.cc
+index 3c2521688..7d41e8675 100644
+--- a/search/TagGroup.cc
++++ b/search/TagGroup.cc
+@@ -59,6 +59,9 @@ TagGroup::TagGroup(TagGroupIndex index,
+   has_loop_tag_(has_loop_tag),
+   own_path_map_(true)
+ {
++  match_index_map_.reserve(path_index_map->size());
++  for (auto const [tag, path_index] : *path_index_map)
++    match_index_map_.insert(tag->matchId(true), path_index);
+ }
+ 
+ TagGroup::TagGroup(const TagGroupBldr *tag_bldr,
+@@ -117,7 +120,7 @@ TagGroup::hash(PathIndexMap *path_index_map,
+ bool
+ TagGroup::hasTag(Tag *tag) const
+ {
+-  return path_index_map_->contains(tag);
++  return match_index_map_.find(tag->matchId(true)) != TagMatchIdMap::not_found;
+ }
+ 
+ size_t
+@@ -125,7 +128,7 @@ TagGroup::pathIndex(Tag *tag) const
+ {
+   size_t path_index;
+   bool exists;
+-  findKeyValue(path_index_map_, tag, path_index, exists);
++  pathIndex(tag, path_index, exists);
+   if (exists)
+     return path_index;
+   else
+@@ -137,7 +140,9 @@ TagGroup::pathIndex(Tag *tag,
+                     size_t &path_index,
+                     bool &exists) const
+ {
+-  findKeyValue(path_index_map_, tag, path_index, exists);
++  const uint32_t index = match_index_map_.find(tag->matchId(true));
++  exists = (index != TagMatchIdMap::not_found);
++  path_index = exists ? index : 0;
+ }
+ 
+ void
+@@ -171,10 +176,8 @@ TagGroupBldr::TagGroupBldr(bool match_crpr_clk_pin,
+   default_path_count_(sta->scenes().size() * RiseFall::index_count
+                       * MinMax::index_count),
+   match_crpr_clk_pin_(match_crpr_clk_pin),
+-  path_index_map_(default_path_count_,
+-                  TagMatchCmpHash(match_crpr_clk_pin, sta),
+-                  TagMatchCmpEqual(match_crpr_clk_pin, sta)),
+   paths_(default_path_count_),
++  path_tags_(default_path_count_),
+   sta_(sta)
+ {
+ }
+@@ -182,7 +185,7 @@ TagGroupBldr::TagGroupBldr(bool match_crpr_clk_pin,
+ bool
+ TagGroupBldr::empty()
+ {
+-  return path_index_map_.empty();
++  return path_index_map_.size() == 0;
+ }
+ 
+ void
+@@ -192,6 +195,7 @@ TagGroupBldr::init(Vertex *vertex)
+   path_index_map_.clear();
+   sorted_paths_valid_ = false;
+   paths_.clear();
++  path_tags_.clear();
+   has_clk_tag_ = false;
+   has_genclk_src_tag_ = false;
+   has_filter_tag_ = false;
+@@ -202,8 +206,10 @@ void
+ TagGroupBldr::reportArrivalEntries() const
+ {
+   PathIndexMap path_index_map(TagMatchLess(match_crpr_clk_pin_, sta_));
+-  for (auto const &[tag, path_index] : path_index_map_)
+-    path_index_map[tag] = path_index;
++  for (size_t i = 0; i < path_tags_.size(); i++) {
++    if (path_tags_[i])
++      path_index_map[path_tags_[i]] = i;
++  }
+   pathIndexMapReport(&path_index_map, sta_);
+ }
+ 
+@@ -225,9 +231,9 @@ TagGroupBldr::tagMatchPath(Tag *tag,
+   // Find matching group tag.
+   // Match is not necessarily equal to original tag because it
+   // must only satisfy tagMatch.
+-  auto itr = path_index_map_.find(tag);
+-  if (itr != path_index_map_.end()) {
+-    path_index = itr->second;
++  const uint32_t index = path_index_map_.find(tag->matchId(match_crpr_clk_pin_));
++  if (index != TagMatchIdMap::not_found) {
++    path_index = index;
+     match = &paths_[path_index];
+   }
+   else {
+@@ -264,11 +270,9 @@ TagGroupBldr::setMatchPath(Path *match,
+ {
+   if (match) {
+     Tag *tag_match = match->tag(sta_);
+-    // If the tag match exists there has to be a path map entry for it.
++    // The path map entry for the tag match is found with either tag.
+     if (tag_match != tag) {
+-      // Replace tag in arrival map.
+-      path_index_map_.erase(tag_match);
+-      path_index_map_.emplace(tag, path_index);
++      path_tags_[path_index] = tag;
+       sorted_paths_valid_ = false;
+     }
+     paths_[path_index].init(vertex_, tag, arrival, prev_path, prev_edge, prev_arc,
+@@ -289,7 +293,12 @@ TagGroupBldr::insertPath(Tag *tag,
+   size_t path_index = paths_.size();
+   // Copied generated clock source paths can match a tag already here;
+   // the last path inserted wins.
+-  path_index_map_.insert_or_assign(tag, path_index);
++  const TagMatchId match_id = tag->matchId(match_crpr_clk_pin_);
++  const uint32_t prev_index = path_index_map_.find(match_id);
++  if (prev_index != TagMatchIdMap::not_found)
++    path_tags_[prev_index] = nullptr;
++  path_index_map_.insert(match_id, path_index);
++  path_tags_.push_back(tag);
+   sorted_paths_valid_ = false;
+   paths_.emplace_back(vertex_, tag, arrival, prev_path, prev_edge, prev_arc, sta_);
+ 
+@@ -321,18 +330,23 @@ TagGroupBldr::makeTagGroup(TagGroupIndex index,
+                       has_genclk_src_tag_, has_filter_tag_, has_loop_tag_, sta);
+ }
+ 
+-BldrPathIndexMap &
+-TagGroupBldr::pathIndexMap()
++void
++TagGroupBldr::erasePath(size_t path_index)
+ {
++  path_index_map_.erase(path_tags_[path_index]->matchId(match_crpr_clk_pin_));
++  path_tags_[path_index] = nullptr;
+   sorted_paths_valid_ = false;
+-  return path_index_map_;
+ }
+ 
+ const TagPathIndexSeq &
+ TagGroupBldr::sortedPaths() const
+ {
+   if (!sorted_paths_valid_) {
+-    sorted_paths_.assign(path_index_map_.begin(), path_index_map_.end());
++    sorted_paths_.clear();
++    for (size_t i = 0; i < path_tags_.size(); i++) {
++      if (path_tags_[i])
++        sorted_paths_.emplace_back(path_tags_[i], i);
++    }
+     const TagMatchLess tag_less(match_crpr_clk_pin_, sta_);
+     std::sort(sorted_paths_.begin(), sorted_paths_.end(),
+               [&tag_less](const std::pair<Tag*, size_t> &entry1,
+@@ -363,8 +377,10 @@ size_t
+ TagGroupBldr::groupHash(const StaState *sta) const
+ {
+   size_t hash = 0;
+-  for (auto const &[tag, path_index] : path_index_map_)
+-    hash += tag->hash(true, sta);
++  for (const Tag *tag : path_tags_) {
++    if (tag)
++      hash += tag->hash(true, sta);
++  }
+   return hash;
+ }
+ 
+@@ -377,7 +393,8 @@ TagGroupBldr::matchesGroup(const TagGroup *tag_group) const
+   // Tags are unique under the match relation on both sides, so every
+   // group tag having a match is the same as every builder tag having one.
+   for (auto const [group_tag, group_path_index] : *group_map) {
+-    if (path_index_map_.find(group_tag) == path_index_map_.end())
++    if (path_index_map_.find(group_tag->matchId(true))
++        == TagMatchIdMap::not_found)
+       return false;
+   }
+   return true;
+@@ -391,17 +408,20 @@ TagGroupBldr::copyPaths(TagGroup *tag_group,
+     // Builder lookups match tags the same way the group's map does.
+     bool found_all = true;
+     for (auto const [group_tag, group_path_index] : *tag_group->pathIndexMap()) {
+-      auto itr = path_index_map_.find(group_tag);
+-      if (itr == path_index_map_.end()) {
++      const uint32_t path_index = path_index_map_.find(group_tag->matchId(true));
++      if (path_index == TagMatchIdMap::not_found) {
+         found_all = false;
+         break;
+       }
+-      paths[group_path_index] = paths_[itr->second];
++      paths[group_path_index] = paths_[path_index];
+     }
+     if (found_all)
+       return;
+   }
+-  for (auto const [tag1, path_index1] : path_index_map_) {
++  for (size_t path_index1 = 0; path_index1 < path_tags_.size(); path_index1++) {
++    Tag *tag1 = path_tags_[path_index1];
++    if (tag1 == nullptr)
++      continue;
+     size_t path_index2;
+     bool exists2;
+     tag_group->pathIndex(tag1, path_index2, exists2);
+@@ -451,55 +471,4 @@ TagGroupEqual::operator()(const TagGroup *tag_group1,
+                            tag_group2->pathIndexMap());
+ }
+ 
+-////////////////////////////////////////////////////////////////
+-
+-TagMatchCmpHash::TagMatchCmpHash(bool match_crpr_clk_pin,
+-                                 const StaState *sta) :
+-  match_crpr_clk_pin_(match_crpr_clk_pin),
+-  sta_(sta)
+-{
+-}
+-
+-// Hashes exactly the fields Tag::matchCmp compares.
+-size_t
+-TagMatchCmpHash::operator()(const Tag *tag) const
+-{
+-  const ClkInfo *clk_info = tag->clkInfo();
+-  const ClockEdge *clk_edge = clk_info->clkEdge();
+-  size_t hash = hash_init_value;
+-  hashIncr(hash, tag->scene()->index());
+-  hashIncr(hash, tag->rfIndex());
+-  hashIncr(hash, tag->minMaxIndex());
+-  hashIncr(hash, clk_edge ? clk_edge->index() + 1 : 0);
+-  hashIncr(hash, tag->isClock());
+-  hashIncr(hash, clk_info->isGenClkSrcPath());
+-  hashIncr(hash, tag->isSegmentStart());
+-  if (match_crpr_clk_pin_)
+-    hashIncr(hash, clk_info->crprClkVertexId(sta_));
+-  // Tag::stateCmp compares states by exception id and state index.
+-  const ExceptionStateSet *states = tag->states();
+-  if (states && !states->empty()) {
+-    hashIncr(hash, states->size());
+-    for (const ExceptionState *state : *states) {
+-      hashIncr(hash, state->exception()->id());
+-      hashIncr(hash, state->index());
+-    }
+-  }
+-  return hash;
+-}
+-
+-TagMatchCmpEqual::TagMatchCmpEqual(bool match_crpr_clk_pin,
+-                                   const StaState *sta) :
+-  match_crpr_clk_pin_(match_crpr_clk_pin),
+-  sta_(sta)
+-{
+-}
+-
+-bool
+-TagMatchCmpEqual::operator()(const Tag *tag1,
+-                             const Tag *tag2) const
+-{
+-  return Tag::matchCmp(tag1, tag2, match_crpr_clk_pin_, sta_) == 0;
+-}
+-
+ }  // namespace sta
+diff --git a/search/TagGroup.hh b/search/TagGroup.hh
+index 52d0c1df2..7fd0ddcc0 100644
+--- a/search/TagGroup.hh
++++ b/search/TagGroup.hh
+@@ -25,7 +25,6 @@
+ #pragma once
+ 
+ #include <atomic>
+-#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -35,6 +34,7 @@
+ #include "SearchClass.hh"
+ #include "StaState.hh"
+ #include "Tag.hh"
++#include "TagMatchId.hh"
+ 
+ namespace sta {
+ 
+@@ -87,6 +87,8 @@ protected:
+ 
+   // tag -> path index
+   PathIndexMap *path_index_map_;
++  // The same by tag match id, for lookups.
++  TagMatchIdMap match_index_map_;
+   // Builder whose tags a probe group stands for, or null.
+   const TagGroupBldr *probe_bldr_{nullptr};
+   size_t hash_;
+@@ -112,40 +114,10 @@ public:
+                   const TagGroup *group2) const;
+ };
+ 
+-// Incremental tag group used to build tag group and associated
+-// arrivals.
+-// Hash consistent with Tag::matchCmp: tags that match have equal hashes.
+-class TagMatchCmpHash
+-{
+-public:
+-  TagMatchCmpHash(bool match_crpr_clk_pin,
+-                  const StaState *sta);
+-  size_t operator()(const Tag *tag) const;
+-
+-private:
+-  bool match_crpr_clk_pin_;
+-  const StaState *sta_;
+-};
+-
+-// Equality that is Tag::matchCmp(tag1, tag2) == 0.
+-class TagMatchCmpEqual
+-{
+-public:
+-  TagMatchCmpEqual(bool match_crpr_clk_pin,
+-                   const StaState *sta);
+-  bool operator()(const Tag *tag1,
+-                  const Tag *tag2) const;
+-
+-private:
+-  bool match_crpr_clk_pin_;
+-  const StaState *sta_;
+-};
+-
+-// Builder tag -> path index, with constant time lookup.
+-using BldrPathIndexMap = std::unordered_map<Tag*, size_t,
+-                                            TagMatchCmpHash, TagMatchCmpEqual>;
+ using TagPathIndexSeq = std::vector<std::pair<Tag*, size_t>>;
+ 
++// Incremental tag group used to build tag group and associated
++// arrivals.
+ class TagGroupBldr
+ {
+ public:
+@@ -161,7 +133,12 @@ public:
+   // Tag -> path index ordered by TagMatchLess, with path indices
+   // numbered in that order; the map of the tag group of these paths.
+   PathIndexMap *makePathIndexMap(const StaState *sta) const;
+-  size_t pathCount() const { return path_index_map_.size();; }
++  size_t pathCount() const { return path_index_map_.size(); }
++  // The number of path indices, erased paths included.
++  size_t pathIndexCount() const { return path_tags_.size(); }
++  // Null if the path has been erased.
++  Tag *pathTag(size_t path_index) const { return path_tags_[path_index]; }
++  void erasePath(size_t path_index);
+   bool hasClkTag() const { return has_clk_tag_; }
+   bool hasGenClkSrcTag() const { return has_genclk_src_tag_; }
+   bool hasFilterTag() const { return has_filter_tag_; }
+@@ -189,8 +166,6 @@ public:
+                   Edge *prev_edge,
+                   TimingArc *prev_arc);
+   void insertPath(const Path &path);
+-  // Callers may erase entries, so this drops the sortedPaths() cache.
+-  BldrPathIndexMap &pathIndexMap();
+   // Tags and their builder path indices ordered by TagMatchLess.
+   const TagPathIndexSeq &sortedPaths() const;
+   bool matchCrprClkPin() const { return match_crpr_clk_pin_; }
+@@ -208,8 +183,11 @@ protected:
+   Vertex *vertex_{nullptr};
+   int default_path_count_{0};
+   bool match_crpr_clk_pin_;
+-  BldrPathIndexMap path_index_map_;
++  // By tag match id.
++  TagMatchIdMap path_index_map_;
+   std::vector<Path>  paths_;
++  // Tags of paths_, null for erased paths.
++  std::vector<Tag*> path_tags_;
+   // sortedPaths() of the current entries when sorted_paths_valid_.
+   mutable TagPathIndexSeq sorted_paths_;
+   mutable bool sorted_paths_valid_{false};
+diff --git a/search/TagMatchId.cc b/search/TagMatchId.cc
+new file mode 100644
+index 000000000..e344e1ff0
+--- /dev/null
++++ b/search/TagMatchId.cc
+@@ -0,0 +1,178 @@
++// OpenSTA, Static Timing Analyzer
++// Copyright (c) 2026, Parallax Software, Inc.
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License
++// along with this program. If not, see <https://www.gnu.org/licenses/>.
++//
++// The origin of this software must not be misrepresented; you must not
++// claim that you wrote the original software.
++//
++// Altered source versions must be plainly marked as such, and must not be
++// misrepresented as being the original software.
++//
++// This notice may not be removed or altered from any source distribution.
++
++#include "TagMatchId.hh"
++
++#include "ClkInfo.hh"
++#include "Clock.hh"
++#include "ExceptionPath.hh"
++#include "Hash.hh"
++#include "Scene.hh"
++#include "Tag.hh"
++
++namespace sta {
++
++// The key holds exactly the fields that Tag::matchCmp compares.
++void
++TagMatchIds::setMatchIds(Tag *tag,
++                         const StaState *sta)
++{
++  const ClkInfo *clk_info = tag->clkInfo();
++  const ClockEdge *clk_edge = clk_info->clkEdge();
++  Key key;
++  key.push_back(tag->scene()->index());
++  key.push_back(tag->rfIndex());
++  key.push_back(tag->minMaxIndex());
++  key.push_back(clk_edge ? clk_edge->index() + 1 : 0);
++  key.push_back((tag->isClock() ? 1 : 0)
++                | (clk_info->isGenClkSrcPath() ? 2 : 0)
++                | (tag->isSegmentStart() ? 4 : 0));
++  // Tag::stateCmp compares states by exception id and state index.
++  if (const ExceptionStateSet *states = tag->states()) {
++    for (const ExceptionState *state : *states) {
++      key.push_back(state->exception()->id());
++      key.push_back(state->index());
++    }
++  }
++  const TagMatchId no_crpr_id = findId(key, ids_[0]);
++  key.push_back(clk_info->crprClkVertexId(sta));
++  const TagMatchId crpr_id = findId(key, ids_[1]);
++  tag->setMatchIds(no_crpr_id, crpr_id);
++}
++
++TagMatchId
++TagMatchIds::findId(const Key &key,
++                    IdMap &ids)
++{
++  return ids.try_emplace(key, ids.size()).first->second;
++}
++
++void
++TagMatchIds::clear()
++{
++  for (IdMap &ids : ids_)
++    ids.clear();
++}
++
++size_t
++TagMatchIds::KeyHash::operator()(const Key &key) const
++{
++  size_t hash = hash_init_value;
++  for (uint64_t value : key)
++    hashIncr(hash, value);
++  return hash;
++}
++
++////////////////////////////////////////////////////////////////
++
++TagMatchIdMap::TagMatchIdMap() :
++  slots_(8),
++  mask_(slots_.size() - 1)
++{
++}
++
++void
++TagMatchIdMap::clear()
++{
++  size_ = 0;
++  epoch_++;
++  if (epoch_ == 0) {
++    // Wrapped around; slots of old epochs would look used.
++    slots_.assign(slots_.size(), Slot());
++    epoch_ = 1;
++  }
++}
++
++void
++TagMatchIdMap::reserve(size_t count)
++{
++  size_t slot_count = slots_.size();
++  while (slot_count < count * 2)
++    slot_count *= 2;
++  if (slot_count > slots_.size())
++    rehash(slot_count);
++}
++
++void
++TagMatchIdMap::rehash(size_t slot_count)
++{
++  std::vector<Slot> old_slots(slot_count);
++  old_slots.swap(slots_);
++  mask_ = slot_count - 1;
++  const uint32_t old_epoch = epoch_;
++  epoch_ = 1;
++  size_ = 0;
++  for (const Slot &slot : old_slots) {
++    if (slot.epoch == old_epoch)
++      insert(slot.id, slot.path_index);
++  }
++}
++
++void
++TagMatchIdMap::insert(TagMatchId id,
++                      uint32_t path_index)
++{
++  // At most half full.
++  if ((size_ + 1) * 2 > slots_.size())
++    rehash(slots_.size() * 2);
++  size_t i = slotIndex(id);
++  while (slots_[i].epoch == epoch_) {
++    if (slots_[i].id == id) {
++      slots_[i].path_index = path_index;
++      return;
++    }
++    i = (i + 1) & mask_;
++  }
++  slots_[i] = {id, path_index, epoch_};
++  size_++;
++}
++
++void
++TagMatchIdMap::erase(TagMatchId id)
++{
++  size_t i = slotIndex(id);
++  while (slots_[i].id != id || slots_[i].epoch != epoch_) {
++    if (slots_[i].epoch != epoch_)
++      return;
++    i = (i + 1) & mask_;
++  }
++  // Move later entries of the probe sequence into the hole when it would
++  // otherwise cut them off from their first slot.
++  size_t hole = i;
++  size_t j = i;
++  while (true) {
++    j = (j + 1) & mask_;
++    if (slots_[j].epoch != epoch_)
++      break;
++    const size_t home = slotIndex(slots_[j].id);
++    if (((j - home) & mask_) >= ((j - hole) & mask_)) {
++      slots_[hole] = slots_[j];
++      hole = j;
++    }
++  }
++  slots_[hole].epoch = epoch_ - 1;
++  size_--;
++}
++
++} // namespace sta
+diff --git a/search/TagMatchId.hh b/search/TagMatchId.hh
+new file mode 100644
+index 000000000..55d972aa0
+--- /dev/null
++++ b/search/TagMatchId.hh
+@@ -0,0 +1,111 @@
++// OpenSTA, Static Timing Analyzer
++// Copyright (c) 2026, Parallax Software, Inc.
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License
++// along with this program. If not, see <https://www.gnu.org/licenses/>.
++//
++// The origin of this software must not be misrepresented; you must not
++// claim that you wrote the original software.
++//
++// Altered source versions must be plainly marked as such, and must not be
++// misrepresented as being the original software.
++//
++// This notice may not be removed or altered from any source distribution.
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
++
++#include "SearchClass.hh"
++#include "StaState.hh"
++
++namespace sta {
++
++// Numbers for tags such that two tags have the same number exactly when
++// Tag::matchCmp says they match. Comparing or hashing the numbers replaces
++// comparing the tags field by field.
++// Not thread safe; Search::findTag uses it with tag_lock_ held.
++class TagMatchIds
++{
++public:
++  void setMatchIds(Tag *tag,
++                   const StaState *sta);
++  void clear();
++
++private:
++  using Key = std::vector<uint64_t>;
++  struct KeyHash
++  {
++    size_t operator()(const Key &key) const;
++  };
++  using IdMap = std::unordered_map<Key, TagMatchId, KeyHash>;
++
++  static TagMatchId findId(const Key &key,
++                           IdMap &ids);
++
++  // Without and with matching the CRPR clock pin.
++  IdMap ids_[2];
++};
++
++// Map from tag match id to path index: open addressing with linear probing.
++// Clearing takes constant time.
++class TagMatchIdMap
++{
++public:
++  static constexpr uint32_t not_found = UINT32_MAX;
++
++  TagMatchIdMap();
++  void clear();
++  void reserve(size_t count);
++  size_t size() const { return size_; }
++  // Path index or not_found.
++  uint32_t find(TagMatchId id) const
++  {
++    size_t i = slotIndex(id);
++    while (slots_[i].epoch == epoch_) {
++      if (slots_[i].id == id)
++        return slots_[i].path_index;
++      i = (i + 1) & mask_;
++    }
++    return not_found;
++  }
++  // Replaces the path index of an id that is already there.
++  void insert(TagMatchId id,
++              uint32_t path_index);
++  void erase(TagMatchId id);
++
++private:
++  struct Slot
++  {
++    TagMatchId id{0};
++    uint32_t path_index{0};
++    // The slot is in use when this is the map's epoch.
++    uint32_t epoch{0};
++  };
++
++  size_t slotIndex(TagMatchId id) const
++  {
++    return (id * UINT64_C(0x9E3779B97F4A7C15) >> 32) & mask_;
++  }
++  void rehash(size_t slot_count);
++
++  std::vector<Slot> slots_;
++  size_t mask_;
++  size_t size_{0};
++  uint32_t epoch_{1};
++};
++
++} // namespace sta

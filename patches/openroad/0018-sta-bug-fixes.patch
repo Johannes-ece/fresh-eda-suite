@@ -1,0 +1,1655 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:07:14 +0000
+Subject: [PATCH] sta: fixes of incremental timing after design changes
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+After an edit, the incremental update could differ from a full one:
+latch D->Q delays were not found again when only their load changed;
+the delays of all drivers of a multi-driver net were not invalidated
+when one of them changed or moved; previous paths could point to paths
+that were deleted or replaced; required times waiting for an update were
+lost on a clock group change; unset_clock_groups -all skipped entries.
+Each case has a test that compares the incremental result with a full
+update. This changes results where the old incremental update was wrong.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/sta/dcalc/GraphDelayCalc.cc b/openroad/sta/dcalc/GraphDelayCalc.cc
+index 533e7cd..805c70d 100644
+--- a/openroad/sta/dcalc/GraphDelayCalc.cc
++++ b/openroad/sta/dcalc/GraphDelayCalc.cc
+@@ -173,6 +173,24 @@ GraphDelayCalc::deleteMultiDrvrNets()
+   deleteContents(drvr_nets);
+ }
+ 
++// The drivers, the delay calculation driver and the capacitance of a
++// multi-driver net are found again the next time one of its drivers is
++// visited. That may be the delay calculation driver of a different set of
++// drivers, so the delays of all of them are invalid.
++void
++GraphDelayCalc::multiDrvrNetInvalid(const Vertex *drvr_vertex)
++{
++  MultiDrvrNet *multi_drvr = multiDrvrNet(drvr_vertex);
++  if (multi_drvr) {
++    for (Vertex *drvr : multi_drvr->drvrs()) {
++      multi_drvr_net_map_.erase(drvr);
++      if (delays_exist_)
++        invalid_delays_.insert(drvr);
++    }
++    delete multi_drvr;
++  }
++}
++
+ void
+ GraphDelayCalc::copyState(const StaState *sta)
+ {
+@@ -187,7 +205,6 @@ void
+ GraphDelayCalc::clear()
+ {
+   delaysInvalid();
+-  deleteMultiDrvrNets();
+ }
+ 
+ float
+@@ -216,6 +233,8 @@ GraphDelayCalc::delaysInvalid()
+   delays_exist_ = false;
+   delays_seeded_ = false;
+   iter_->clear();
++  // The net capacitances and driver levels may have changed.
++  deleteMultiDrvrNets();
+   // No need to keep track of incremental updates any more.
+   invalid_delays_.clear();
+   invalid_check_edges_.clear();
+@@ -245,13 +264,9 @@ GraphDelayCalc::delayInvalid(Vertex *vertex)
+ {
+   debugPrint(debug_, "delay_calc", 2, "delay invalid {}",
+              vertex->to_string(this));
+-  if (delays_exist_) {
++  if (delays_exist_)
+     invalid_delays_.insert(vertex);
+-    // Invalidate driver that triggers dcalc for multi-driver nets.
+-    MultiDrvrNet *multi_drvr = multiDrvrNet(vertex);
+-    if (multi_drvr)
+-      invalid_delays_.insert(multi_drvr->dcalcDrvr());
+-  }
++  multiDrvrNetInvalid(vertex);
+ }
+ 
+ void
+@@ -271,15 +286,9 @@ void
+ GraphDelayCalc::deleteVertexBefore(Vertex *vertex)
+ {
+   iter_->deleteVertexBefore(vertex);
++  multiDrvrNetInvalid(vertex);
+   if (delays_exist_)
+     invalid_delays_.erase(vertex);
+-  MultiDrvrNet *multi_drvr = multiDrvrNet(vertex);
+-  if (multi_drvr) {
+-    // Don't bother incrementally updating MultiDrvrNet.
+-    for (Vertex *drvr_vertex : multi_drvr->drvrs())
+-      multi_drvr_net_map_.erase(drvr_vertex);
+-    delete multi_drvr;
+-  }
+ }
+ 
+ ////////////////////////////////////////////////////////////////
+@@ -363,13 +372,7 @@ GraphDelayCalc::findDelays(Level level)
+ 
+   // Timing checks require slews at both ends of the arc,
+   // so find their delays after all slews are known.
+-  for (Edge *check_edge : invalid_check_edges_)
+-    findCheckEdgeDelays(check_edge, arc_delay_calc_);
+-  invalid_check_edges_.clear();
+-
+-  for (Edge *latch_edge : invalid_latch_edges_)
+-    findLatchEdgeDelays(latch_edge);
+-  invalid_latch_edges_.clear();
++  findInvalidEdgeDelays();
+ 
+   delays_exist_ = true;
+   debugPrint(debug_, "delay_calc", 1, "found {} delays", dcalc_count);
+@@ -675,6 +678,32 @@ GraphDelayCalc::findDelays(Vertex *drvr_vertex)
+   findVertexDelay(drvr_vertex, arc_delay_calc_);
+   if (observer_)
+     observer_->delaysChanged();
++  // The edges may be deleted before the next findDelays(level).
++  findInvalidEdgeDelays();
++}
++
++void
++GraphDelayCalc::findInvalidEdgeDelays()
++{
++  for (Edge *check_edge : invalid_check_edges_)
++    findCheckEdgeDelays(check_edge, arc_delay_calc_);
++  invalid_check_edges_.clear();
++
++  for (Edge *latch_edge : invalid_latch_edges_)
++    findLatchEdgeDelays(latch_edge);
++  invalid_latch_edges_.clear();
++}
++
++static bool
++hasWireFanin(Vertex *vertex,
++             const Graph *graph)
++{
++  VertexInEdgeIterator edge_iter(vertex, graph);
++  while (edge_iter.hasNext()) {
++    if (edge_iter.next()->isWire())
++      return true;
++  }
++  return false;
+ }
+ 
+ void
+@@ -709,21 +738,40 @@ GraphDelayCalc::findVertexDelay(Vertex *vertex,
+                            if (!delays_exist_
+                                || loadSlewChanged(fanout, load_slew_prev,
+                                                   load_pin_index_map)) {
+-                             iter_->enqueue(fanout);
++                             enqueueDelay(fanout);
+                            }
+                          });
+   }
+   else if (vertex->isLoad(network_)) {
+     // Load vertex.
+     // Includes top level bidirect load vertex with wire edge to bidirect driver.
++    if (!hasWireFanin(vertex, graph_))
++      // The driver was disconnected or deleted. Incremental levelization
++      // does not reduce the level, so the vertex may not be a root.
++      seedLoadSlew(vertex);
+     enqueueCheckEdges(vertex);
+     graph_->visitFanouts(vertex, search_non_latch_pred_,
+                          [this] (Vertex *fanout) {
+-                           iter_->enqueue(fanout);
++                           enqueueDelay(fanout);
+                          });
+   }
+ }
+ 
++// The delays of all drivers of a multi-driver net are found when its delay
++// calculation driver is visited, so visit it when any of them is.
++void
++GraphDelayCalc::enqueueDelay(Vertex *vertex)
++{
++  iter_->enqueue(vertex);
++  if (delays_exist_
++      && vertex->isDriver(network_)
++      && network_->isLeaf(vertex->pin())) {
++    MultiDrvrNet *multi_drvr = findMultiDrvrNet(vertex);
++    if (multi_drvr)
++      iter_->enqueue(multi_drvr->dcalcDrvr());
++  }
++}
++
+ DrvrLoadSlews
+ GraphDelayCalc::loadSlews(const LoadPinIndexMap &load_pin_index_map)
+ {
+@@ -979,6 +1027,12 @@ GraphDelayCalc::findDriverDelays1(Vertex *drvr_vertex,
+       delay_changed |= findDriverEdgeDelays(drvr_vertex, multi_drvr, edge,
+                                             arc_delay_calc, load_pin_index_map,
+                                             drvr_slew_set, load_slew_set);
++    else {
++      // The D->Q delays and slews depend on the load that changed. They are
++      // found after the slews of all vertices.
++      LockGuard lock(invalid_edge_lock_);
++      invalid_latch_edges_.insert(edge);
++    }
+   }
+   for (const RiseFall *rf : RiseFall::range()) {
+     if (!drvr_slew_set[rf->index()])
+@@ -1104,9 +1158,19 @@ GraphDelayCalc::findDriverArcDelays(Vertex *drvr_vertex,
+       for (size_t drvr_idx = 0; drvr_idx < dcalc_args.size(); drvr_idx++) {
+         ArcDcalcArg &dcalc_arg = dcalc_args[drvr_idx];
+         ArcDcalcResult &dcalc_result = dcalc_results[drvr_idx];
+-        delay_changed |= annotateDelaysSlews(dcalc_arg.edge(), dcalc_arg.arc(),
+-                                             dcalc_result, load_pin_index_map,
+-                                             scene, min_max);
++        Edge *edge1 = dcalc_arg.edge();
++        bool delay_changed1 = annotateDelaysSlews(edge1, dcalc_arg.arc(),
++                                                  dcalc_result, load_pin_index_map,
++                                                  scene, min_max);
++        // The caller only notifies for the edges of drvr_vertex. When the
++        // other drivers are visited their delays do not change any more.
++        if (delay_changed1 && observer_ && edge1 != edge) {
++          Vertex *drvr_vertex1 = edge1->to(graph_);
++          observer_->delayChangedFrom(edge1->from(graph_));
++          observer_->delayChangedFrom(drvr_vertex1);
++          observer_->delayChangedTo(drvr_vertex1);
++        }
++        delay_changed |= delay_changed1;
+       }
+     }
+     else {
+diff --git a/openroad/sta/dcalc/test/CMakeLists.txt b/openroad/sta/dcalc/test/CMakeLists.txt
+index 0714bc4..09e8ddd 100644
+--- a/openroad/sta/dcalc/test/CMakeLists.txt
++++ b/openroad/sta/dcalc/test/CMakeLists.txt
+@@ -1,9 +1,11 @@
+ sta_module_tests("dcalc"
+   TESTS
++    latch_load
+     case_analysis_leak
+     ccs_ceff
+     ccs_ceff_reduce
+     incr_annotated_load_slew
++    multi_drvr_edit
+     prima_report
+ )
+ 
+diff --git a/openroad/sta/dcalc/test/cpp/CMakeLists.txt b/openroad/sta/dcalc/test/cpp/CMakeLists.txt
+index 36abda7..405b684 100644
+--- a/openroad/sta/dcalc/test/cpp/CMakeLists.txt
++++ b/openroad/sta/dcalc/test/cpp/CMakeLists.txt
+@@ -48,3 +48,20 @@ gtest_discover_tests(TestDmpAccuracy
+   WORKING_DIRECTORY ${STA_HOME}
+   PROPERTIES LABELS "cpp\;module_dcalc"
+ )
++
++add_executable(TestLatchLoad TestLatchLoad.cc)
++target_link_libraries(TestLatchLoad
++  OpenSTA
++  GTest::gtest
++  GTest::gtest_main
++  ${TCL_LIBRARY}
++)
++target_include_directories(TestLatchLoad PRIVATE
++  ${STA_HOME}/include/sta
++  ${STA_HOME}
++  ${CMAKE_BINARY_DIR}/include/sta
++)
++gtest_discover_tests(TestLatchLoad
++  WORKING_DIRECTORY ${STA_HOME}
++  PROPERTIES LABELS "cpp\;module_dcalc"
++)
+diff --git a/openroad/sta/dcalc/test/cpp/TestLatchLoad.cc b/openroad/sta/dcalc/test/cpp/TestLatchLoad.cc
+new file mode 100644
+index 0000000..3b000cc
+--- /dev/null
++++ b/openroad/sta/dcalc/test/cpp/TestLatchLoad.cc
+@@ -0,0 +1,92 @@
++#include <gtest/gtest.h>
++#include <tcl.h>
++
++#include <vector>
++
++#include "Graph.hh"
++#include "GraphDelayCalc.hh"
++#include "Liberty.hh"
++#include "MinMax.hh"
++#include "Network.hh"
++#include "ReportTcl.hh"
++#include "Sta.hh"
++#include "TimingArc.hh"
++#include "TimingRole.hh"
++
++namespace sta {
++
++// Delay calculation of one driver, as used for trial changes.
++class LatchLoadTest : public ::testing::Test {
++protected:
++  void SetUp() override {
++    interp_ = Tcl_CreateInterp();
++    initSta();
++    sta_ = new Sta;
++    Sta::setSta(sta_);
++    sta_->makeComponents();
++    ReportTcl *report = dynamic_cast<ReportTcl*>(sta_->report());
++    if (report)
++      report->setTclInterp(interp_);
++    ASSERT_NE(sta_->readLiberty("test/nangate45/Nangate45_typ.lib", false),
++              nullptr);
++    ASSERT_TRUE(sta_->readVerilog("dcalc/test/dcalc_latch_load.v"));
++    ASSERT_TRUE(sta_->linkDesign("top", true));
++    sta_->findDelays();
++  }
++
++  void TearDown() override {
++    deleteAllMemory();
++    if (interp_)
++      Tcl_DeleteInterp(interp_);
++  }
++
++  Vertex *latchQ() {
++    Network *network = sta_->cmdNetwork();
++    return sta_->graph()->pinDrvrVertex(network->findPin("lat1/Q"));
++  }
++
++  std::vector<float> latchDtoQDelays() {
++    std::vector<float> delays;
++    Graph *graph = sta_->graph();
++    VertexInEdgeIterator edge_iter(latchQ(), graph);
++    while (edge_iter.hasNext()) {
++      Edge *edge = edge_iter.next();
++      if (edge->role() == TimingRole::latchDtoQ()) {
++        for (TimingArc *arc : edge->timingArcSet()->arcs())
++          delays.push_back(delayAsFloat(graph->arcDelay(edge, arc, 0)));
++      }
++    }
++    return delays;
++  }
++
++  Sta *sta_{nullptr};
++  Tcl_Interp *interp_{nullptr};
++};
++
++TEST_F(LatchLoadTest, FindDriverDelays) {
++  Network *network = sta_->cmdNetwork();
++  const std::vector<float> before = latchDtoQDelays();
++  ASSERT_FALSE(before.empty());
++  Instance *load = network->findInstance("b1");
++  sta_->replaceCell(load, network->findLibertyCell("BUF_X16"));
++  sta_->graphDelayCalc()->findDelays(latchQ());
++  const std::vector<float> incr = latchDtoQDelays();
++  sta_->delaysInvalid();
++  sta_->findDelays();
++  const std::vector<float> full = latchDtoQDelays();
++  ASSERT_EQ(incr.size(), full.size());
++  for (size_t i = 0; i < full.size(); i++) {
++    EXPECT_GT(full[i], before[i]);
++    EXPECT_FLOAT_EQ(incr[i], full[i]);
++  }
++}
++
++// The latch edges must not be used after the latch is deleted.
++TEST_F(LatchLoadTest, DeleteLatchAfterFindDriverDelays) {
++  Network *network = sta_->cmdNetwork();
++  sta_->graphDelayCalc()->findDelays(latchQ());
++  sta_->deleteInstance(network->findInstance("lat1"));
++  sta_->findDelays();
++}
++
++} // namespace sta
+diff --git a/openroad/sta/dcalc/test/dcalc_latch_load.ok b/openroad/sta/dcalc/test/dcalc_latch_load.ok
+new file mode 100644
+index 0000000..66da30e
+--- /dev/null
++++ b/openroad/sta/dcalc/test/dcalc_latch_load.ok
+@@ -0,0 +1,3 @@
++net load: 0 of 6 values differ from a full update
++larger load cell: 0 of 6 values differ from a full update
++load disconnected: 0 of 6 values differ from a full update
+diff --git a/openroad/sta/dcalc/test/dcalc_latch_load.tcl b/openroad/sta/dcalc/test/dcalc_latch_load.tcl
+new file mode 100644
+index 0000000..8a9d3be
+--- /dev/null
++++ b/openroad/sta/dcalc/test/dcalc_latch_load.tcl
+@@ -0,0 +1,43 @@
++# The latch D->Q delay depends on the load of Q, so it has to be updated when
++# only the load changes. The slacks and arrivals after each edit must match a
++# full update.
++read_liberty ../../test/nangate45/Nangate45_typ.lib
++read_verilog dcalc_latch_load.v
++link_design top
++create_clock -name clk -period 10 [get_ports en]
++set_input_delay -clock clk 2 [get_ports d1]
++set_input_delay -clock clk 7 [get_ports d2]
++set_output_delay -clock clk 0 [get_ports out*]
++
++# Data arrives while the latches are transparent.
++proc latch_slacks { } {
++  set slacks {}
++  foreach pin [get_pins {lat1/Q lat2/Q}] {
++    lappend slacks [get_property $pin slack_max] [get_property $pin arrival_max_rise] \
++      [get_property $pin arrival_max_fall]
++  }
++  return $slacks
++}
++
++proc check_edit { name edit } {
++  latch_slacks
++  uplevel #0 $edit
++  set incr [latch_slacks]
++  sta::delays_invalid
++  sta::arrivals_invalid
++  set full [latch_slacks]
++  set diff_count 0
++  foreach value $incr full_value $full {
++    if { $value ne $full_value && abs($value - $full_value) > 1e-4 } {
++      incr diff_count
++    }
++  }
++  puts "$name: $diff_count of [llength $full] values differ from a full update"
++}
++
++check_edit "net load" {set_load 20 [get_nets q1]; set_load 20 [get_nets q2]}
++check_edit "larger load cell" {
++  replace_cell b1 NangateOpenCellLibrary/BUF_X16
++  replace_cell b2 NangateOpenCellLibrary/BUF_X16
++}
++check_edit "load disconnected" {disconnect_pin q1 b1/A; disconnect_pin q2 b2/A}
+diff --git a/openroad/sta/dcalc/test/dcalc_latch_load.v b/openroad/sta/dcalc/test/dcalc_latch_load.v
+new file mode 100644
+index 0000000..34c8fc4
+--- /dev/null
++++ b/openroad/sta/dcalc/test/dcalc_latch_load.v
+@@ -0,0 +1,9 @@
++module top (d1, d2, en, out1, out2);
++  input d1, d2, en;
++  output out1, out2;
++  wire q1, q2;
++  DLH_X1 lat1 (.D(d1), .G(en), .Q(q1));
++  DLL_X1 lat2 (.D(d2), .GN(en), .Q(q2));
++  BUF_X1 b1 (.A(q1), .Z(out1));
++  BUF_X1 b2 (.A(q2), .Z(out2));
++endmodule
+diff --git a/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.ok b/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.ok
+new file mode 100644
+index 0000000..386297d
+--- /dev/null
++++ b/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.ok
+@@ -0,0 +1,9 @@
++driver joins net: 0 slacks differ from a full update
++driver leaves net: 0 slacks differ from a full update
++driver replaced: 0 slacks differ from a full update
++load leaves net: 0 slacks differ from a full update
++load leaves single driver net: 0 slacks differ from a full update
++load resized: 0 slacks differ from a full update
++load reconnected: 0 slacks differ from a full update
++driver reconnected: 0 slacks differ from a full update
++driver input slew: 0 slacks differ from a full update
+diff --git a/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.tcl b/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.tcl
+new file mode 100644
+index 0000000..ff6feab
+--- /dev/null
++++ b/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.tcl
+@@ -0,0 +1,91 @@
++# Incremental delay calculation when drivers and loads move between nets with
++# multiple drivers. The slacks after each edit must match a full update.
++read_liberty ../../test/nangate45/Nangate45_typ.lib
++
++proc load_design { } {
++  read_verilog dcalc_multi_drvr_edit.v
++  link_design top
++  create_clock -name clk -period 10 [get_ports clk]
++  set_input_delay -clock clk 0 [get_ports {a1 b1 c1 c2}]
++  set_output_delay -clock clk 0 [get_ports d*]
++  set_load 5 [get_ports d*]
++}
++
++proc pin_slacks { } {
++  set slacks {}
++  foreach pin [get_pins */*] {
++    dict set slacks [get_full_name $pin] \
++      [list [get_property $pin slack_max] [get_property $pin slack_min]]
++  }
++  return $slacks
++}
++
++proc check_edit { name edits } {
++  load_design
++  pin_slacks
++  foreach edit $edits {
++    if { [catch { uplevel #0 $edit; pin_slacks } msg] } {
++      puts "$name: $msg"
++      return
++    }
++  }
++  set incr_slacks [pin_slacks]
++  sta::delays_invalid
++  sta::arrivals_invalid
++  set diff_count 0
++  dict for {pin slacks} [pin_slacks] {
++    foreach full $slacks incr [dict get $incr_slacks $pin] {
++      if { $full ne $incr
++           && (![string is double -strict $full]
++               || ![string is double -strict $incr]
++               || abs($full - $incr) > 1e-4) } {
++        incr diff_count
++      }
++    }
++  }
++  puts "$name: $diff_count slacks differ from a full update"
++}
++
++# Connect a pin without disconnecting it from its net first.
++proc reconnect { inst_name port_name net_name } {
++  set inst [get_cells $inst_name]
++  set port [[$inst cell] find_port $port_name]
++  sta::connect_pin_cmd $inst $port [get_nets $net_name]
++}
++
++check_edit "driver joins net" {
++  {disconnect_pin nc dc/ZN; connect_pin na dc/ZN}
++}
++check_edit "driver leaves net" {
++  {disconnect_pin nc dc/ZN; connect_pin na dc/ZN}
++  {disconnect_pin na dc/ZN; connect_pin nc dc/ZN}
++}
++# The driver that leaves is replaced by one with a higher level.
++check_edit "driver replaced" {
++  {disconnect_pin nc dc/ZN; connect_pin na dc/ZN}
++  {disconnect_pin na dc/ZN; connect_pin nd dc/ZN
++   disconnect_pin ne de/ZN; connect_pin na de/ZN}
++}
++check_edit "load leaves net" {
++  {disconnect_pin nc dc/ZN; connect_pin na dc/ZN}
++  {disconnect_pin na l1/A1}
++}
++check_edit "load leaves single driver net" {
++  {disconnect_pin na l1/A1}
++}
++check_edit "load resized" {
++  {disconnect_pin nc dc/ZN; connect_pin na dc/ZN}
++  {replace_cell l1 NangateOpenCellLibrary/NAND2_X4}
++}
++check_edit "load reconnected" {
++  {reconnect l1 A1 nb}
++}
++check_edit "driver reconnected" {
++  {reconnect db ZN nd}
++}
++# The driver with the changed input slew is not the one that delay
++# calculation uses for the net.
++check_edit "driver input slew" {
++  {disconnect_pin nb db/ZN; connect_pin na db/ZN}
++  {set_input_transition 0.5 [get_ports b1]}
++}
+diff --git a/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.v b/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.v
+new file mode 100644
+index 0000000..07f32be
+--- /dev/null
++++ b/openroad/sta/dcalc/test/dcalc_multi_drvr_edit.v
+@@ -0,0 +1,19 @@
++module top (a1, b1, c1, c2, d1, d2, d3, d4, d5, clk);
++  input a1, b1, c1, c2, clk;
++  output d1, d2, d3, d4, d5;
++  wire na, nb, nc, nd, ne, i1, i2, i3, i4;
++  BUF_X1 pa (.A(a1), .Z(i1));
++  BUF_X1 pb (.A(i1), .Z(i2));
++  BUF_X1 pc (.A(i2), .Z(i3));
++  BUF_X1 pd (.A(i3), .Z(i4));
++  INV_X1 da (.A(i2), .ZN(na));
++  INV_X1 db (.A(b1), .ZN(nb));
++  INV_X1 dc (.A(c1), .ZN(nc));
++  INV_X1 dd (.A(c2), .ZN(nd));
++  INV_X1 de (.A(i4), .ZN(ne));
++  NAND2_X1 l1 (.A1(na), .A2(nb), .ZN(d1));
++  NAND2_X1 l2 (.A1(na), .A2(nb), .ZN(d2));
++  NAND2_X1 l3 (.A1(nc), .A2(nd), .ZN(d3));
++  NAND2_X1 l4 (.A1(nc), .A2(nd), .ZN(d4));
++  NAND2_X1 l5 (.A1(ne), .A2(d2), .ZN(d5));
++endmodule
+diff --git a/openroad/sta/graph/Graph.cc b/openroad/sta/graph/Graph.cc
+index beb6395..835f9f0 100644
+--- a/openroad/sta/graph/Graph.cc
++++ b/openroad/sta/graph/Graph.cc
+@@ -1294,6 +1294,9 @@ Vertex::setPaths(Path *paths)
+ {
+   delete [] paths_;
+   paths_ = paths;
++  // The saved required times are by index of the previous paths.
++  deleteSavedRequireds();
++  requiredsNotCurrent();
+ }
+ 
+ void
+@@ -1301,6 +1304,7 @@ Vertex::deletePaths()
+ {
+   delete [] paths_;
+   paths_ = nullptr;
++  prev_tags_hash_ = 0;
+   tag_group_index_ = tag_group_index_max;
+   deleteSavedRequireds();
+   requiredsNotCurrent();
+diff --git a/openroad/sta/include/sta/Graph.hh b/openroad/sta/include/sta/Graph.hh
+index 9e6863d..d7a6636 100644
+--- a/openroad/sta/include/sta/Graph.hh
++++ b/openroad/sta/include/sta/Graph.hh
+@@ -25,6 +25,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <map>
+ #include <mutex>
+ 
+@@ -273,6 +274,9 @@ public:
+   void deletePaths();
+   TagGroupIndex tagGroupIndex() const;
+   void setTagGroupIndex(TagGroupIndex tag_index);
++  // Hash of the tags of the paths' previous paths when the paths were set.
++  uint64_t prevTagsHash() const { return prev_tags_hash_; }
++  void setPrevTagsHash(uint64_t hash) { prev_tags_hash_ = hash; }
+   // True when set_assigned_transition recorded a slew for this pin.
+   bool slewAnnotated() const { return slew_annotated_; }
+   void setSlewAnnotated(bool annotated);
+@@ -356,6 +360,7 @@ protected:
+   float *slews_;
+   // Search
+   Path *paths_;
++  uint64_t prev_tags_hash_;
+   float *saved_requireds_;
+ 
+   // These fields are written by multiple threads, so they
+diff --git a/openroad/sta/include/sta/GraphDelayCalc.hh b/openroad/sta/include/sta/GraphDelayCalc.hh
+index fc72564..aa907fd 100644
+--- a/openroad/sta/include/sta/GraphDelayCalc.hh
++++ b/openroad/sta/include/sta/GraphDelayCalc.hh
+@@ -291,9 +291,12 @@ protected:
+                              const Scene *scene,
+                              const MinMax *min_max);
+   void findLatchEdgeDelays(Edge *edge);
++  void findInvalidEdgeDelays();
+   void findCheckEdgeDelays(Edge *edge,
+                            ArcDelayCalc *arc_delay_calc);
+   void deleteMultiDrvrNets();
++  void multiDrvrNetInvalid(const Vertex *drvr_vertex);
++  void enqueueDelay(Vertex *vertex);
+   Slew checkEdgeClkSlew(const Vertex *from_vertex,
+                         const RiseFall *from_rf,
+                         const Scene *scene,
+diff --git a/openroad/sta/include/sta/Search.hh b/openroad/sta/include/sta/Search.hh
+index c6f2f0c..9559778 100644
+--- a/openroad/sta/include/sta/Search.hh
++++ b/openroad/sta/include/sta/Search.hh
+@@ -572,6 +572,11 @@ protected:
+   void deletePaths();
+   // Delete with incremental tns/wns update.
+   void deletePathsIncr(Vertex *vertex);
++  void updateFanoutPrevPaths(Vertex *vertex,
++                             const TagGroup *prev_tag_group,
++                             const TagGroup *tag_group,
++                             Path *paths);
++  void checkPrevPathsCleared();
+   TagGroup *findTagGroup(TagGroupBldr *tag_bldr,
+                          TagGroupSet *tag_group_cache);
+   void deleteFilterTags();
+@@ -717,6 +722,11 @@ protected:
+   ExceptionTo *filter_to_{nullptr};
+   VertexSet filtered_arrivals_;
+   std::mutex filtered_arrivals_lock_;
++  std::mutex fanout_prev_paths_lock_;
++  // Previous paths were cleared and their vertices may not be visited yet.
++  bool prev_paths_cleared_{false};
++  // Required times were found while prev_paths_cleared_.
++  bool requireds_prev_paths_cleared_{false};
+ 
+   bool found_downstream_clk_pins_{false};
+   std::vector<Path*> enum_paths_;
+diff --git a/openroad/sta/network/ConcreteNetwork.cc b/openroad/sta/network/ConcreteNetwork.cc
+index c438dbc..876f71b 100644
+--- a/openroad/sta/network/ConcreteNetwork.cc
++++ b/openroad/sta/network/ConcreteNetwork.cc
+@@ -1375,6 +1375,8 @@ ConcreteNetwork::connect(Instance *inst,
+     ConcreteNet *prev_net = cpin->net_;
+     if (prev_net)
+       disconnectNetPin(prev_net, cpin);
++    if (cpin->term_)
++      disconnectPin(reinterpret_cast<Pin*>(cpin));
+   }
+   // Bus and bundle ports have no pin index, so they have no pin to connect.
+   else if (cport->isBus() || cport->isBundle())
+diff --git a/openroad/sta/sdc/Sdc.cc b/openroad/sta/sdc/Sdc.cc
+index c637140..1566e9a 100644
+--- a/openroad/sta/sdc/Sdc.cc
++++ b/openroad/sta/sdc/Sdc.cc
+@@ -2507,8 +2507,11 @@ Sdc::removeClockGroups(const std::string &name)
+ void
+ Sdc::removeClockGroupsLogicallyExclusive()
+ {
+-
+-  for (const auto &[name, groups] : clk_groups_name_map_) {
++  // removeClockGroups erases the map entry.
++  for (auto itr = clk_groups_name_map_.begin();
++       itr != clk_groups_name_map_.end();) {
++    ClockGroups *groups = itr->second;
++    itr++;
+     if (groups->logicallyExclusive())
+       removeClockGroups(groups);
+   }
+@@ -2525,7 +2528,11 @@ Sdc::removeClockGroupsLogicallyExclusive(const std::string &name)
+ void
+ Sdc::removeClockGroupsPhysicallyExclusive()
+ {
+-  for (const auto &[name, groups] : clk_groups_name_map_) {
++  // removeClockGroups erases the map entry.
++  for (auto itr = clk_groups_name_map_.begin();
++       itr != clk_groups_name_map_.end();) {
++    ClockGroups *groups = itr->second;
++    itr++;
+     if (groups->physicallyExclusive())
+       removeClockGroups(groups);
+   }
+@@ -2542,7 +2549,11 @@ Sdc::removeClockGroupsPhysicallyExclusive(const std::string &name)
+ void
+ Sdc::removeClockGroupsAsynchronous()
+ {
+-  for (const auto &[name, groups] : clk_groups_name_map_) {
++  // removeClockGroups erases the map entry.
++  for (auto itr = clk_groups_name_map_.begin();
++       itr != clk_groups_name_map_.end();) {
++    ClockGroups *groups = itr->second;
++    itr++;
+     if (groups->asynchronous())
+       removeClockGroups(groups);
+   }
+diff --git a/openroad/sta/sdc/Sdc.tcl b/openroad/sta/sdc/Sdc.tcl
+index f8f23df..c1755d3 100644
+--- a/openroad/sta/sdc/Sdc.tcl
++++ b/openroad/sta/sdc/Sdc.tcl
+@@ -1731,11 +1731,11 @@ proc unset_clk_groups_cmd { cmd cmd_args } {
+ 
+   if { $all } {
+     if { $logically_exclusive } {
+-      unset_clock_groups_logically_exclusive_all
++      unset_clock_groups_logically_exclusive
+     } elseif { $physically_exclusive } {
+-      unset_clock_groups_physically_exclusive_all
++      unset_clock_groups_physically_exclusive
+     } elseif { $asynchronous } {
+-      unset_clock_groups_asynchronous_all
++      unset_clock_groups_asynchronous
+     }
+   } else {
+     foreach name $names {
+diff --git a/openroad/sta/sdc/test/CMakeLists.txt b/openroad/sta/sdc/test/CMakeLists.txt
+index 8aaaa63..57f64bf 100644
+--- a/openroad/sta/sdc/test/CMakeLists.txt
++++ b/openroad/sta/sdc/test/CMakeLists.txt
+@@ -34,6 +34,7 @@ sta_module_tests("sdc"
+     removal_reset
+     remove_clock_gating
+     sense_unset_override
++    unset_clock_groups_all
+     variables
+     write_comprehensive
+     write_disabled_groups
+diff --git a/openroad/sta/sdc/test/sdc_unset_clock_groups_all.ok b/openroad/sta/sdc/test/sdc_unset_clock_groups_all.ok
+new file mode 100644
+index 0000000..f770ae3
+--- /dev/null
++++ b/openroad/sta/sdc/test/sdc_unset_clock_groups_all.ok
+@@ -0,0 +1,4 @@
++9 groups
++unset_clock_groups -logically_exclusive -all: 6 groups
++unset_clock_groups -physically_exclusive -all: 3 groups
++unset_clock_groups -asynchronous -all: 0 groups
+diff --git a/openroad/sta/sdc/test/sdc_unset_clock_groups_all.tcl b/openroad/sta/sdc/test/sdc_unset_clock_groups_all.tcl
+new file mode 100644
+index 0000000..b267682
+--- /dev/null
++++ b/openroad/sta/sdc/test/sdc_unset_clock_groups_all.tcl
+@@ -0,0 +1,28 @@
++# unset_clock_groups -all
++read_liberty ../../test/nangate45/Nangate45_typ.lib
++read_verilog sdc_test2.v
++link_design sdc_test2
++create_clock -name clk1 -period 10 [get_ports clk1]
++create_clock -name clk2 -period 20 [get_ports clk2]
++
++proc group_count { } {
++  set sdc_file [file join $::result_dir sdc_unset_clock_groups_all.sdc]
++  write_sdc -no_timestamp $sdc_file
++  set stream [open $sdc_file]
++  set text [read $stream]
++  close $stream
++  return [regexp -all {set_clock_groups} $text]
++}
++source ../../test/helpers.tcl
++
++foreach flag {-logically_exclusive -physically_exclusive -asynchronous} {
++  foreach name {a b c} {
++    set_clock_groups $flag -name g$flag$name \
++      -group [get_clocks clk1] -group [get_clocks clk2]
++  }
++}
++puts "[group_count] groups"
++foreach flag {-logically_exclusive -physically_exclusive -asynchronous} {
++  unset_clock_groups $flag -all
++  puts "unset_clock_groups $flag -all: [group_count] groups"
++}
+diff --git a/openroad/sta/search/Search.cc b/openroad/sta/search/Search.cc
+index 2c706de..404e832 100644
+--- a/openroad/sta/search/Search.cc
++++ b/openroad/sta/search/Search.cc
+@@ -28,6 +28,7 @@
+ #include <atomic>
+ #include <bit>
+ #include <cstddef>
++#include <cstdint>
+ #include <vector>
+ 
+ // OpenROAD fork: analysis_corner support.
+@@ -444,6 +445,53 @@ Search::saveEnumPath(Path *path)
+   enum_paths_.push_back(path);
+ }
+ 
++// The paths of vertex are about to be replaced by paths (null if they are
++// deleted). A fanout vertex is only visited again if the arrival search goes
++// that far (see findArrivals(level)), and the required time search follows
++// previous paths from any level (crpr, clock path of a path delay). Point the
++// fanout paths to the new paths, or to nothing where the path is gone.
++void
++Search::updateFanoutPrevPaths(Vertex *vertex,
++                              const TagGroup *prev_tag_group,
++                              const TagGroup *tag_group,
++                              Path *paths)
++{
++  const Path *prev_begin = vertex->paths();
++  const Path *prev_end = prev_begin + prev_tag_group->pathCount();
++  // Other fanins of a fanout vertex may be visited by other threads.
++  LockGuard lock(fanout_prev_paths_lock_);
++  VertexOutEdgeIterator edge_iter(vertex, graph_);
++  while (edge_iter.hasNext()) {
++    Edge *edge = edge_iter.next();
++    const TimingRole *role = edge->role();
++    if (role->isTimingCheck()
++        // These do not go to a higher level, so another thread may be
++        // replacing the fanout paths. The required time search does not
++        // follow previous paths through latch D->Q edges.
++        || role->isLatchDtoQ()
++        || edge->isDisabledLoop())
++      continue;
++    VertexPathIterator path_iter(edge->to(graph_), graph_);
++    while (path_iter.hasNext()) {
++      Path *path = path_iter.next();
++      const Path *prev_path = path->prevPath();
++      if (prev_path && !std::less<const Path*>()(prev_path, prev_begin)
++          && std::less<const Path*>()(prev_path, prev_end)) {
++        size_t path_index = 0;
++        bool exists = false;
++        if (tag_group)
++          tag_group->pathIndex(prev_path->tag(this), path_index, exists);
++        if (exists)
++          path->setPrevPath(&paths[path_index]);
++        else {
++          path->clearPrevPath(this);
++          prev_paths_cleared_ = true;
++        }
++      }
++    }
++  }
++}
++
+ // Delete with incremental tns/wns update.
+ void
+ Search::deletePathsIncr(Vertex *vertex)
+@@ -451,6 +499,9 @@ Search::deletePathsIncr(Vertex *vertex)
+   tnsNotifyBefore(vertex);
+   if (worst_slacks_)
+     worst_slacks_->worstSlackNotifyBefore(vertex);
++  const TagGroup *tag_group = tagGroup(vertex);
++  if (tag_group)
++    updateFanoutPrevPaths(vertex, tag_group, nullptr, nullptr);
+   deletePaths(vertex);
+ }
+ 
+@@ -839,7 +890,10 @@ Search::deleteEdgeBefore(Edge *edge)
+   VertexPathIterator path_iter(to, graph_);
+   while (path_iter.hasNext()) {
+     Path *path = path_iter.next();
+-    path->clearPrevPath(this);
++    if (path->prevPath()) {
++      path->clearPrevPath(this);
++      prev_paths_cleared_ = true;
++    }
+   }
+ }
+ 
+@@ -882,9 +936,11 @@ Search::requiredsInvalid()
+ {
+   debugPrint(debug_, "search", 1, "requireds invalid");
+   requiredsNotCurrent();
+-  requireds_exist_ = false;
++  // The required times saved in the paths still exist and seeding only
++  // propagates the endpoint required times that change. Keep the vertices
++  // that are waiting for a required time update (and keep recording new ones
++  // and removing deleted ones) because seeding does not reach them.
+   requireds_seeded_ = false;
+-  clearInvalidVertices(*invalid_requireds_, BfsIndex::required_invalid);
+   tns_exists_ = false;
+   clearWorstSlack();
+   invalid_tns_.clear();
+@@ -1447,6 +1503,29 @@ ArrivalVisitor::constrainedRequiredsInvalid(Vertex *vertex,
+   }
+ }
+ 
++// Hash of the tags of a path and its previous path.
++static uint64_t
++prevTagHash(const Path *path,
++            const StaState *sta)
++{
++  const Path *prev_path = path->prevPath();
++  if (prev_path == nullptr)
++    return 0;
++  uint64_t hash = (static_cast<uint64_t>(path->tagIndex(sta)) << 32)
++    | prev_path->tagIndex(sta);
++  hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9ULL;
++  hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebULL;
++  return hash ^ (hash >> 31);
++}
++
++// The previous path is compared by its edge, arc and tag. The address of
++// the previous path says nothing about a change: the paths of the from
++// vertex may have been deleted and made again at another address or at the
++// same one. For the same reason the previous path of a vertex path may be a
++// deleted path until the vertex is visited, so its tag is only known from
++// the hash that was found when the vertex paths were set.
++// The previous paths of the vertex paths are updated here because the vertex
++// paths are not set when the arrivals did not change.
+ bool
+ Search::arrivalsChanged(Vertex *vertex,
+                         TagGroupBldr *tag_bldr)
+@@ -1456,6 +1535,7 @@ Search::arrivalsChanged(Vertex *vertex,
+     TagGroup *tag_group = tagGroup(vertex);
+     if (tag_group == nullptr || tag_group->pathCount() != tag_bldr->pathCount())
+       return true;
++    uint64_t prev_tags_hash = 0;
+     for (auto const [tag1, path_index1] : *tag_group->pathIndexMap()) {
+       Path *path1 = &paths1[path_index1];
+       Path *path2 = tag_bldr->tagMatchPath(tag1);
+@@ -1463,11 +1543,13 @@ Search::arrivalsChanged(Vertex *vertex,
+           || path1->tag(this) != path2->tag(this)
+           || !delayEqual(path1->arrival(), path2->arrival(), this)
+           || path1->prevEdge(this) != path2->prevEdge(this)
+-          || path1->prevArc(this) != path2->prevArc(this)
+-          || path1->prevPath() != path2->prevPath())
++          || path1->prevArc(this) != path2->prevArc(this))
+         return true;
++      prev_tags_hash += prevTagHash(path2, this);
++      if (path1->prevPath() != path2->prevPath())
++        path1->setPrevPath(path2->prevPath());
+     }
+-    return false;
++    return prev_tags_hash != vertex->prevTagsHash();
+   }
+   else
+     return !tag_bldr->empty();
+@@ -3080,17 +3162,23 @@ Search::setVertexArrivals(Vertex *vertex,
+     }
+     else {
+       requiredInputsChanged(vertex);
++      Path *paths = new Path[tag_group->pathCount()];
++      tag_bldr->copyPaths(tag_group, paths);
+       if (prev_tag_group) {
+-        vertex->deletePaths();
++        updateFanoutPrevPaths(vertex, prev_tag_group, tag_group, paths);
+         prev_tag_group->decrRefCount();
+         requiredInvalid(vertex);
+       }
+-      size_t path_count = tag_group->pathCount();
+-      Path *paths = vertex->makePaths(path_count);
+-      tag_bldr->copyPaths(tag_group, paths);
++      // Deletes the previous paths.
++      vertex->setPaths(paths);
+       vertex->setTagGroupIndex(tag_group->index());
+       tag_group->incrRefCount();
+     }
++    const Path *paths = vertex->paths();
++    uint64_t prev_tags_hash = 0;
++    for (size_t i = 0; i < tag_group->pathCount(); i++)
++      prev_tags_hash += prevTagHash(&paths[i], this);
++    vertex->setPrevTagsHash(prev_tags_hash);
+     if (tag_group->hasFilterTag()) {
+       if (filtered_arrivals)
+         filtered_arrivals->push_back(vertex);
+@@ -3577,6 +3665,9 @@ Search::findRequireds(Level level)
+   debugPrint(debug_, "search", 1, "find requireds to level {}", level);
+   RequiredVisitor req_visitor(this);
+   required_iter_->ensureSize();
++  checkPrevPathsCleared();
++  if (prev_paths_cleared_)
++    requireds_prev_paths_cleared_ = true;
+   if (!requireds_seeded_)
+     seedRequireds();
+   seedInvalidRequireds();
+@@ -3587,12 +3678,37 @@ Search::findRequireds(Level level)
+   stats.report("Find requireds");
+ }
+ 
++// Paths have no previous path from the time it is deleted until their vertex
++// is visited. Required times found meanwhile may lack crpr. When the arrivals
++// do not change after that nothing invalidates these required times, so find
++// them again from the endpoints once all arrivals are found.
++void
++Search::checkPrevPathsCleared()
++{
++  if (prev_paths_cleared_
++      && arrival_iter_->empty()
++      && invalid_arrivals_->empty()
++      && pending_arrivals_.empty()) {
++    prev_paths_cleared_ = false;
++    if (requireds_prev_paths_cleared_) {
++      requireds_prev_paths_cleared_ = false;
++      requiredsInvalid();
++    }
++  }
++}
++
+ void
+ Search::seedRequireds()
+ {
+   ensureDownstreamClkPins();
+   const VertexSet &ends = endpoints();
+   seedRequireds(VertexSeq(ends.begin(), ends.end()));
++  // seedRequired only finds the required time of the endpoint checks.
++  // The fanout of the endpoint is included when the vertex is visited.
++  for (Vertex *vertex : ends) {
++    if (vertex->hasFanout())
++      required_iter_->enqueue(vertex);
++  }
+   requireds_seeded_ = true;
+   requireds_exist_ = true;
+ }
+@@ -4464,6 +4580,7 @@ void
+ Search::wnsTnsPreamble()
+ {
+   findAllArrivals();
++  checkPrevPathsCleared();
+   // Required times are only needed at endpoints.
+   if (requireds_seeded_) {
+     VertexSeq ends;
+diff --git a/openroad/sta/search/Sta.cc b/openroad/sta/search/Sta.cc
+index 16a3f27..b6a0bf9 100644
+--- a/openroad/sta/search/Sta.cc
++++ b/openroad/sta/search/Sta.cc
+@@ -5278,6 +5278,10 @@ Sta::connectPin(Instance *inst,
+                 Net *net)
+ {
+   NetworkEdit *network = networkCmdEdit();
++  // Connecting a connected pin moves it, so remove the edges of its old net.
++  const Pin *prev_pin = network->findPin(inst, port);
++  if (prev_pin && (network->net(prev_pin) || network->term(prev_pin)))
++    disconnectPinBefore(prev_pin);
+   Pin *pin = network->connect(inst, port, net);
+   connectPinAfter(pin);
+ }
+@@ -5288,6 +5292,10 @@ Sta::connectPin(Instance *inst,
+                 Net *net)
+ {
+   NetworkEdit *network = networkCmdEdit();
++  // Connecting a connected pin moves it, so remove the edges of its old net.
++  const Pin *prev_pin = network->findPin(inst, port);
++  if (prev_pin && (network->net(prev_pin) || network->term(prev_pin)))
++    disconnectPinBefore(prev_pin);
+   Pin *pin = network->connect(inst, port, net);
+   connectPinAfter(pin);
+ }
+@@ -5587,6 +5595,9 @@ Sta::connectDrvrPinAfter(Vertex *vertex)
+     Vertex *to_vertex = edge->to(graph_);
+     search_->arrivalInvalid(to_vertex);
+     search_->endpointInvalid(to_vertex);
++    // The other drivers of the net share the load with this one now.
++    if (edge->isWire())
++      delaysInvalidFromFanin(to_vertex);
+     for (Mode *mode : modes_)
+       mode->sdc()->clkHpinDisablesChanged(to_vertex->pin());
+   }
+@@ -5717,6 +5728,9 @@ Sta::deleteEdge(Edge *edge)
+   if (!edge->role()->isTimingCheck()) {
+     search_->deleteEdgeBefore(edge);
+     graph_delay_calc_->delayInvalid(to);
++    // The driver of a deleted wire edge has a different load.
++    if (edge->isWire())
++      graph_delay_calc_->delayInvalid(edge->from(graph_));
+     levelize_->relevelizeFrom(to);
+     levelize_->deleteEdgeBefore(edge);
+     for (Mode *mode : modes_)
+@@ -5837,8 +5851,9 @@ Sta::deletePinBefore(const Pin *pin)
+           Edge *edge = in_edge_iter.next();
+           if (edge->role()->isWire()) {
+             Vertex *from = edge->from(graph_);
+-            // Only notify to_vertex (from_vertex will be deleted).
++            // Only notify from vertex (to will be deleted).
+             search_->requiredInvalid(from);
++            graph_delay_calc_->delayInvalid(from);
+           }
+           levelize_->deleteEdgeBefore(edge);
+         }
+diff --git a/openroad/sta/search/test/CMakeLists.txt b/openroad/sta/search/test/CMakeLists.txt
+index caec6a7..c1b3e3a 100644
+--- a/openroad/sta/search/test/CMakeLists.txt
++++ b/openroad/sta/search/test/CMakeLists.txt
+@@ -4,6 +4,7 @@ sta_module_tests("search"
+     analysis_corner
+     analysis_corner_props
+     annotated_write_verilog
++    arrivals_prev_path
+     assigned_delays
+     bfs_lazy_visitors
+     bfs_parallel
+@@ -73,6 +74,7 @@ sta_module_tests("search"
+     report_path_latch_expanded
+     report_path_pvt_cap
+     report_path_types
++    requireds_clk_groups
+     sdc_advanced
+     search_arrival_required
+     sim_const_prop
+diff --git a/openroad/sta/search/test/cpp/CMakeLists.txt b/openroad/sta/search/test/cpp/CMakeLists.txt
+index f348ebe..a8291a0 100644
+--- a/openroad/sta/search/test/cpp/CMakeLists.txt
++++ b/openroad/sta/search/test/cpp/CMakeLists.txt
+@@ -23,6 +23,7 @@ sta_cpp_test(TestSearchStaInitB)
+ sta_cpp_test(TestSearchStaDesign)
+ sta_cpp_test(TestSearchStaDesignB)
+ sta_cpp_test(TestSearchIncremental)
++sta_cpp_test(TestSearchPartialArrivals)
+ # OpenROAD fork: lazy-indexed invalid vertex queue.
+ sta_cpp_test(TestInvalidVertexQueue)
+ 
+@@ -35,5 +36,6 @@ add_custom_target(TestSearch
+     TestSearchStaDesign
+     TestSearchStaDesignB
+     TestSearchIncremental
++    TestSearchPartialArrivals
+     TestInvalidVertexQueue
+ )
+diff --git a/openroad/sta/search/test/cpp/TestSearchPartialArrivals.cc b/openroad/sta/search/test/cpp/TestSearchPartialArrivals.cc
+new file mode 100644
+index 0000000..13532af
+--- /dev/null
++++ b/openroad/sta/search/test/cpp/TestSearchPartialArrivals.cc
+@@ -0,0 +1,222 @@
++#include <gtest/gtest.h>
++#include <tcl.h>
++#include <functional>
++
++#include "ExceptionPath.hh"
++#include "Graph.hh"
++#include "Levelize.hh"
++#include "MinMax.hh"
++#include "Network.hh"
++#include "Path.hh"
++#include "ReportTcl.hh"
++#include "Sdc.hh"
++#include "Search.hh"
++#include "Sta.hh"
++#include "TagGroup.hh"
++#include "Transition.hh"
++
++namespace sta {
++
++// Arrivals found up to a level, then required times, without completing the
++// arrivals in between. The clock paths above that level are used for crpr.
++class PartialArrivalsTest : public ::testing::Test {
++protected:
++  void SetUp() override {
++    interp_ = Tcl_CreateInterp();
++    initSta();
++    sta_ = new Sta;
++    Sta::setSta(sta_);
++    sta_->makeComponents();
++    ReportTcl *report = dynamic_cast<ReportTcl*>(sta_->report());
++    if (report)
++      report->setTclInterp(interp_);
++    ASSERT_NE(sta_->readLiberty("test/nangate45/Nangate45_typ.lib", false),
++              nullptr);
++    ASSERT_TRUE(sta_->readVerilog("search/test/search_partial_arrivals.v"));
++    ASSERT_TRUE(sta_->linkDesign("search_partial_arrivals", true));
++
++    Sdc *sdc = sta_->cmdSdc();
++    sta_->setAnalysisType(AnalysisType::ocv, sdc);
++    makeClock("clk", "clk", 10.0F);
++    makeClock("vclk", nullptr, 8.0F);
++    Clock *clk = sdc->findClock("clk");
++    sta_->setPropagatedClock(clk, sta_->cmdMode());
++    setInputDelay("in1", clk);
++    setInputDelay("en1", clk);
++    setInputDelay("en2", sdc->findClock("vclk"));
++    sta_->findRequireds();
++  }
++
++  void TearDown() override {
++    deleteAllMemory();
++    if (interp_)
++      Tcl_DeleteInterp(interp_);
++  }
++
++  Pin *findPin(const char *name) { return sta_->cmdNetwork()->findPin(name); }
++
++  void makeClock(const char *name, const char *port, float period) {
++    Network *network = sta_->cmdNetwork();
++    PinSet *pins = new PinSet(network);
++    if (port)
++      pins->insert(network->findPin(network->topInstance(), port));
++    FloatSeq *waveform = new FloatSeq{0.0F, period / 2};
++    sta_->makeClock(name, *pins, false, period, *waveform, "",
++                    sta_->cmdMode());
++  }
++
++  void setInputDelay(const char *port, Clock *clk) {
++    Network *network = sta_->cmdNetwork();
++    sta_->setInputDelay(network->findPin(network->topInstance(), port),
++                        RiseFallBoth::riseFall(), clk, RiseFall::rise(),
++                        nullptr, false, false, MinMaxAll::all(), false, 0.1F,
++                        sta_->cmdSdc());
++  }
++
++  // Follow the paths of pin to their start. The previous paths must be paths
++  // of the vertex they come from.
++  void checkPrevPaths(const char *pin_name) {
++    Graph *graph = sta_->graph();
++    Vertex *vertex = graph->pinLoadVertex(findPin(pin_name));
++    int path_count = 0;
++    VertexPathIterator path_iter(vertex, graph);
++    while (path_iter.hasNext()) {
++      Path *path = path_iter.next();
++      path_count++;
++      while (path->prevPath()) {
++        Path *prev_path = path->prevPath();
++        Vertex *prev_vertex = path->prevVertex(sta_);
++        TagGroup *tag_group = sta_->search()->tagGroup(prev_vertex);
++        ASSERT_NE(tag_group, nullptr);
++        const Path *begin = prev_vertex->paths();
++        const Path *end = begin + tag_group->pathCount();
++        ASSERT_FALSE(std::less<const Path*>()(prev_path, begin)
++                     || !std::less<const Path*>()(prev_path, end))
++          << "previous path of " << path->vertex(sta_)->to_string(sta_)
++          << " is not a path of " << prev_vertex->to_string(sta_);
++        path = prev_path;
++      }
++    }
++    EXPECT_GT(path_count, 0);
++  }
++
++  // The clock paths of pin start at the clock source.
++  void checkClockPaths(const char *pin_name) {
++    checkPrevPaths(pin_name);
++    if (HasFatalFailure())
++      return;
++    Graph *graph = sta_->graph();
++    int clk_path_count = 0;
++    VertexPathIterator path_iter(graph->pinLoadVertex(findPin(pin_name)),
++                                 graph);
++    while (path_iter.hasNext()) {
++      Path *path = path_iter.next();
++      if (path->isClock(sta_)) {
++        clk_path_count++;
++        while (path->prevPath())
++          path = path->prevPath();
++        EXPECT_EQ(path->vertex(sta_)->to_string(sta_), "clk");
++      }
++    }
++    EXPECT_GT(clk_path_count, 0);
++  }
++
++  // Remove the enable arrivals and find arrivals up to drvr_pin.
++  void partialArrivals(const char *drvr_pin,
++                       const char *load_pin) {
++    sta_->disconnectPin(findPin("en_gate/ZN"));
++    sta_->ensureLevelized();
++    Graph *graph = sta_->graph();
++    Level level = graph->pinDrvrVertex(findPin(drvr_pin))->level();
++    ASSERT_LT(level, graph->pinLoadVertex(findPin(load_pin))->level());
++    sta_->findDelays(level);
++    sta_->search()->findArrivals(level);
++  }
++
++  Slack pinSlack(const char *pin_name,
++                 const MinMax *min_max) {
++    Vertex *vertex = sta_->graph()->pinLoadVertex(findPin(pin_name));
++    return sta_->slack(vertex, min_max);
++  }
++
++  Sta *sta_{nullptr};
++  Tcl_Interp *interp_{nullptr};
++};
++
++// The clock gate output loses the enable arrivals, so its paths are replaced.
++// The clock paths after it are not visited.
++TEST_F(PartialArrivalsTest, ClockGateDataArrivalsChange) {
++  checkClockPaths("latch1/G");
++  partialArrivals("clk_gate/ZN", "clk_buf1/A");
++  checkClockPaths("latch1/G");
++  if (HasFatalFailure())
++    // The required time search would follow the same paths.
++    return;
++
++  // Crpr of the latch D->Q required times.
++  sta_->search()->requiredInvalid(findPin("latch1/D"));
++  sta_->search()->findRequireds(0);
++
++  // The remaining arrivals are found after that.
++  sta_->findRequireds();
++  checkClockPaths("latch1/G");
++}
++
++// The same for a gate in the data path. The clock path of a path delay that
++// ignores the clock latency is found by following the data path.
++TEST_F(PartialArrivalsTest, DataPathArrivalsChange) {
++  PinSet *to_pins = new PinSet(sta_->cmdNetwork());
++  to_pins->insert(findPin("reg2/D"));
++  Sdc *sdc = sta_->cmdSdc();
++  ExceptionTo *to = sta_->makeExceptionTo(to_pins, nullptr, nullptr,
++                                          RiseFallBoth::riseFall(),
++                                          RiseFallBoth::riseFall(), sdc);
++  sta_->makePathDelay(nullptr, nullptr, to, MinMax::max(), true, false, 3.0F,
++                      "", sdc);
++  sta_->findRequireds();
++  checkPrevPaths("reg2/D");
++  partialArrivals("data_gate/ZN", "buf2/A");
++  checkPrevPaths("reg2/D");
++  if (HasFatalFailure())
++    return;
++
++  sta_->search()->requiredInvalid(findPin("reg2/D"));
++  sta_->search()->findRequireds(0);
++  sta_->findRequireds();
++  checkPrevPaths("reg2/D");
++}
++
++// Reconnecting a clock buffer clears the previous paths of its input. The
++// required times found before the arrivals there have no crpr, and the
++// arrivals do not change when they are found.
++TEST_F(PartialArrivalsTest, RequiredsWithoutPrevPaths) {
++  Sdc *sdc = sta_->cmdSdc();
++  Network *network = sta_->cmdNetwork();
++  for (TimingDerateType type : {TimingDerateType::cell_delay,
++                                TimingDerateType::net_delay}) {
++    sta_->setTimingDerate(type, PathClkOrData::clk, RiseFallBoth::riseFall(),
++                          EarlyLate::early(), 0.8F, sdc);
++    sta_->setTimingDerate(type, PathClkOrData::clk, RiseFallBoth::riseFall(),
++                          EarlyLate::late(), 1.2F, sdc);
++  }
++  sta_->findRequireds();
++  const Slack slack = pinSlack("reg2/D", MinMax::min());
++  const Slack slack_up = pinSlack("buf2/A", MinMax::min());
++
++  Pin *buf_a = findPin("clk_buf3/A");
++  Net *net = network->net(buf_a);
++  Instance *buf = network->instance(buf_a);
++  LibertyPort *port = network->libertyPort(buf_a);
++  sta_->disconnectPin(buf_a);
++  sta_->connectPin(buf, port, net);
++  sta_->ensureLevelized();
++  sta_->findDelays(0);
++  sta_->search()->findArrivals(0);
++  sta_->search()->requiredInvalid(findPin("reg2/D"));
++  sta_->search()->findRequireds(0);
++
++  EXPECT_FLOAT_EQ(pinSlack("buf2/A", MinMax::min()), slack_up);
++  EXPECT_FLOAT_EQ(pinSlack("reg2/D", MinMax::min()), slack);
++}
++
++} // namespace sta
+diff --git a/openroad/sta/search/test/search_arrivals_prev_path.ok b/openroad/sta/search/test/search_arrivals_prev_path.ok
+new file mode 100644
+index 0000000..3325a9e
+--- /dev/null
++++ b/openroad/sta/search/test/search_arrivals_prev_path.ok
+@@ -0,0 +1,96 @@
++Startpoint: in2 (input port clocked by clk1)
++Endpoint: out1 (output port clocked by clk1)
++Path Group: clk1
++Path Type: max
++
++  Delay    Time   Description
++---------------------------------------------------------
++   0.00    0.00   clock clk1 (rise edge)
++   0.00    0.00   clock network delay (ideal)
++   0.00    0.00 v input external delay
++   0.00    0.00 v in2 (in)
++   0.01    0.01 ^ g1/ZN (NAND2_X1)
++   0.01    0.02 v g2/ZN (INV_X1)
++   0.01    0.03 ^ g3/ZN (INV_X1)
++   0.00    0.03 v g4/ZN (INV_X1)
++   0.00    0.03 v out1 (out)
++           0.03   data arrival time
++
++  10.00   10.00   clock clk1 (rise edge)
++   0.00   10.00   clock network delay (ideal)
++   0.00   10.00   clock reconvergence pessimism
++   0.00   10.00   output external delay
++          10.00   data required time
++---------------------------------------------------------
++          10.00   data required time
++          -0.03   data arrival time
++---------------------------------------------------------
++           9.97   slack (MET)
++
++
++--- add clk2 arrival at in2 ---
++search: find arrivals pass 1
++search: find arrivals to level 90
++search: found 4 arrivals
++worst slack max 9.97
++Startpoint: in2 (input port clocked by clk1)
++Endpoint: out1 (output port clocked by clk1)
++Path Group: clk1
++Path Type: max
++
++  Delay    Time   Description
++---------------------------------------------------------
++   0.00    0.00   clock clk1 (rise edge)
++   0.00    0.00   clock network delay (ideal)
++   0.00    0.00 v input external delay
++   0.00    0.00 v in2 (in)
++   0.01    0.01 ^ g1/ZN (NAND2_X1)
++   0.01    0.02 v g2/ZN (INV_X1)
++   0.01    0.03 ^ g3/ZN (INV_X1)
++   0.00    0.03 v g4/ZN (INV_X1)
++   0.00    0.03 v out1 (out)
++           0.03   data arrival time
++
++  10.00   10.00   clock clk1 (rise edge)
++   0.00   10.00   clock network delay (ideal)
++   0.00   10.00   clock reconvergence pessimism
++   0.00   10.00   output external delay
++          10.00   data required time
++---------------------------------------------------------
++          10.00   data required time
++          -0.03   data arrival time
++---------------------------------------------------------
++           9.97   slack (MET)
++
++
++--- change the previous path ---
++Startpoint: in1 (input port clocked by clk1)
++Endpoint: out1 (output port clocked by clk1)
++Path Group: clk1
++Path Type: max
++
++  Delay    Time   Description
++---------------------------------------------------------
++   0.00    0.00   clock clk1 (rise edge)
++   0.00    0.00   clock network delay (ideal)
++   1.00    1.00 ^ input external delay
++   0.00    1.00 ^ in1 (in)
++   0.01    1.01 v g1/ZN (NAND2_X1)
++   0.01    1.02 ^ g2/ZN (INV_X1)
++   0.01    1.03 v g3/ZN (INV_X1)
++   0.01    1.03 ^ g4/ZN (INV_X1)
++   0.00    1.03 ^ out1 (out)
++           1.03   data arrival time
++
++  10.00   10.00   clock clk1 (rise edge)
++   0.00   10.00   clock network delay (ideal)
++   0.00   10.00   clock reconvergence pessimism
++   0.00   10.00   output external delay
++          10.00   data required time
++---------------------------------------------------------
++          10.00   data required time
++          -1.03   data arrival time
++---------------------------------------------------------
++           8.97   slack (MET)
++
++
+diff --git a/openroad/sta/search/test/search_arrivals_prev_path.tcl b/openroad/sta/search/test/search_arrivals_prev_path.tcl
+new file mode 100644
+index 0000000..0944b2b
+--- /dev/null
++++ b/openroad/sta/search/test/search_arrivals_prev_path.tcl
+@@ -0,0 +1,26 @@
++# The arrival search must stop at vertices where the arrivals, tags and
++# previous paths did not change, even though the paths of the fanin vertex have
++# moved in memory because its tag group changed.
++read_liberty ../../test/nangate45/Nangate45_typ.lib
++read_verilog search_arrivals_prev_path.v
++link_design top
++create_clock -name clk1 -period 10 [get_ports clk1]
++create_clock -name clk2 -period 10 [get_ports clk2]
++set_input_delay -clock clk1 0 [get_ports {in1 in2}]
++set_output_delay -clock clk1 0 [get_ports out1]
++# Paths from clk2 stop at g2/A.
++set_false_path -from [get_clocks clk2] -through [get_pins g2/A]
++report_checks
++
++puts "--- add clk2 arrival at in2 ---"
++sta::set_debug search 1
++set_input_delay -clock clk2 -add_delay 0 [get_ports in2]
++report_worst_slack
++sta::set_debug search 0
++
++# The previous paths that were not searched again are valid.
++report_checks
++
++puts "--- change the previous path ---"
++set_input_delay -clock clk1 1 [get_ports in1]
++report_checks
+diff --git a/openroad/sta/search/test/search_arrivals_prev_path.v b/openroad/sta/search/test/search_arrivals_prev_path.v
+new file mode 100644
+index 0000000..17ef308
+--- /dev/null
++++ b/openroad/sta/search/test/search_arrivals_prev_path.v
+@@ -0,0 +1,9 @@
++module top (in1, in2, out1, clk1, clk2);
++  input in1, in2, clk1, clk2;
++  output out1;
++  wire n2, n3, n4;
++  NAND2_X1 g1 (.A1(in1), .A2(in2), .ZN(n2));
++  INV_X1 g2 (.A(n2), .ZN(n3));
++  INV_X1 g3 (.A(n3), .ZN(n4));
++  INV_X1 g4 (.A(n4), .ZN(out1));
++endmodule
+diff --git a/openroad/sta/search/test/search_partial_arrivals.v b/openroad/sta/search/test/search_partial_arrivals.v
+new file mode 100644
+index 0000000..ac9edd3
+--- /dev/null
++++ b/openroad/sta/search/test/search_partial_arrivals.v
+@@ -0,0 +1,19 @@
++module search_partial_arrivals (clk, in1, en1, en2, out1);
++  input clk, in1, en1, en2;
++  output out1;
++  wire en, gclk, gclk1, gclk2, gclk3, gclk4, q1, d2, d3, d4, d5, q2;
++
++  NAND2_X1 en_gate (.A1(en1), .A2(en2), .ZN(en));
++  AND2_X1 clk_gate (.A1(clk), .A2(en), .ZN(gclk));
++  CLKBUF_X1 clk_buf1 (.A(gclk), .Z(gclk1));
++  CLKBUF_X1 clk_buf2 (.A(gclk1), .Z(gclk2));
++  DFF_X1 reg1 (.D(in1), .CK(gclk2), .Q(q1));
++  BUF_X1 buf1 (.A(q1), .Z(d2));
++  DLH_X1 latch1 (.D(d2), .G(gclk2), .Q(out1));
++  NAND2_X1 data_gate (.A1(q1), .A2(en), .ZN(d3));
++  BUF_X1 buf2 (.A(d3), .Z(d4));
++  BUF_X1 buf3 (.A(d4), .Z(d5));
++  CLKBUF_X1 clk_buf3 (.A(gclk2), .Z(gclk3));
++  CLKBUF_X1 clk_buf4 (.A(gclk3), .Z(gclk4));
++  DFF_X1 reg2 (.D(d5), .CK(gclk4), .Q(q2));
++endmodule
+diff --git a/openroad/sta/search/test/search_requireds_clk_groups.ok b/openroad/sta/search/test/search_requireds_clk_groups.ok
+new file mode 100644
+index 0000000..b12f7cd
+--- /dev/null
++++ b/openroad/sta/search/test/search_requireds_clk_groups.ok
+@@ -0,0 +1,19 @@
++--- clock groups before delay change ---
++initial: 9.677720 0.318034
++incremental: 9.577721 0.418034
++full: 9.577721 0.418034
++--- clock groups after delay change ---
++initial: 9.677720 0.318034
++incremental: 9.577721 0.418034
++full: 9.577721 0.418034
++--- clock groups after_update delay change ---
++initial: 9.677720 0.318034
++incremental: 9.577721 0.418034
++full: 9.577721 0.418034
++--- delete after clock groups change ---
++initial: 9.677720 0.318034
++worst slack max INF
++--- endpoint with fanout ---
++initial: 4.677720 1.018034
++incremental: 4.677720 1.018034
++full: 4.677720 1.018034
+diff --git a/openroad/sta/search/test/search_requireds_clk_groups.tcl b/openroad/sta/search/test/search_requireds_clk_groups.tcl
+new file mode 100644
+index 0000000..067c909
+--- /dev/null
++++ b/openroad/sta/search/test/search_requireds_clk_groups.tcl
+@@ -0,0 +1,68 @@
++# Required times waiting for an update must survive a clock group change.
++# The g1 A2->ZN delay is between the other g1 delays, so the arrival and
++# required times of out1 do not change with it.
++read_liberty ../../test/nangate45/Nangate45_typ.lib
++
++proc load_design { } {
++  read_verilog search_requireds_clk_groups.v
++  link_design top
++  create_clock -name clk -period 10 [get_ports clk]
++  create_clock -name vclk -period 9
++  set_input_delay -clock clk 0 [get_ports in*]
++  set_output_delay -clock clk 0 [get_ports out1]
++  set_assigned_delay -cell -from g1/A1 -to g1/ZN 0.1
++  set_assigned_delay -cell -from g1/A2 -to g1/ZN 0.3
++  set_assigned_delay -cell -from g1/A3 -to g1/ZN 0.5
++}
++
++proc report_slack { when } {
++  set pin [get_pins b2/Z]
++  puts "$when: [get_property $pin slack_max] [get_property $pin slack_min]"
++}
++
++proc clk_groups { } {
++  set_clock_groups -asynchronous -name g1 -group [get_clocks vclk]
++}
++
++foreach order {before after after_update} {
++  puts "--- clock groups $order delay change ---"
++  load_design
++  report_slack "initial"
++  if { $order == "before" } {
++    clk_groups
++  }
++  set_assigned_delay -cell -from g1/A2 -to g1/ZN 0.4
++  if { $order == "after_update" } {
++    worst_negative_slack
++  }
++  if { $order != "before" } {
++    clk_groups
++  }
++  report_slack "incremental"
++  sta::arrivals_invalid
++  report_slack "full"
++}
++
++# Delete instances after a clock group change with required times waiting.
++puts "--- delete after clock groups change ---"
++load_design
++report_slack "initial"
++set_output_delay -clock clk 1 [get_ports out1]
++worst_negative_slack
++clk_groups
++foreach inst {b1 b2 b3} {
++  delete_instance $inst
++}
++sta::find_requireds
++report_worst_slack
++
++# The required time of an endpoint with fanout includes its fanout.
++puts "--- endpoint with fanout ---"
++load_design
++set_output_delay -clock clk 5 [get_ports out1]
++set_output_delay -clock clk 1 [get_pins b2/Z]
++report_slack "initial"
++clk_groups
++report_slack "incremental"
++sta::arrivals_invalid
++report_slack "full"
+diff --git a/openroad/sta/search/test/search_requireds_clk_groups.v b/openroad/sta/search/test/search_requireds_clk_groups.v
+new file mode 100644
+index 0000000..1523124
+--- /dev/null
++++ b/openroad/sta/search/test/search_requireds_clk_groups.v
+@@ -0,0 +1,9 @@
++module top (in1, in2, in3, out1, out2, clk);
++  input in1, in2, in3, clk;
++  output out1, out2;
++  wire n1, n2, n3;
++  BUF_X1 b1 (.A(in1), .Z(n1));
++  BUF_X1 b2 (.A(in2), .Z(n2));
++  BUF_X1 b3 (.A(in3), .Z(n3));
++  NAND3_X1 g1 (.A1(n1), .A2(n2), .A3(n3), .ZN(out1));
++endmodule

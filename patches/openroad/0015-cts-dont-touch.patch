@@ -1,0 +1,145 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 06:03:14 +0000
+Subject: [PATCH] cts: skip dont_touch nets instead of stopping
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+A clock tree on a net disconnects all of its sinks, which odb refuses for a
+dont_touch net, so clock tree synthesis stopped with ODB-0372 after some of the
+trees had been written. Skip such a net with a warning, like a net given with
+-skip_nets. Do not put delay buffers on it either, and do not clone a clock
+gate that drives it or takes an input from it. The nets behind it still get
+trees of their own.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+--- a/openroad/cts/README.md
++++ b/openroad/cts/README.md
+@@ -183,7 +183,7 @@
+ | `-sink_clustering_max_diameter` | Specifies maximum diameter (in microns) of sink cluster for the register tree. The allowed values are integers `[0, MAX_INT]`. If this is not specified, the diameter is not used as a hard limit; clusters are grown subject to the same capacitance limit and the resulting maximum cluster diameter is selected automatically. The auto-selected value is data dependent and is not restricted to a fixed set of values such as 50/100/200. |
+ | `-sink_clustering_size` | Specifies the maximum number of sinks per cluster for the register tree. The allowed values are integers `[0, MAX_INT]`. If this is not specified, the size is not used as a hard limit; instead clusters are grown subject to a capacitance limit (the sink buffer input capacitance times an internal factor of 10), and the resulting maximum cluster size is selected automatically. The auto-selected value can be any positive integer and is data dependent (it is not restricted to a fixed set of values such as 10/20/30); it is bounded above by an internal cap (default 30, or the sink buffer max fanout when that is smaller). |
+ | `-sink_clustering_levels` | ... |
+-| `-skip_nets` | Tcl list containing the clock nets to be skipped (e.g. `{net1, net2}`). If the net is a root clock net, the whole clock is skipped, otherwise only the subnet specified is skipped. |
++| `-skip_nets` | Tcl list containing the clock nets to be skipped (e.g. `{net1, net2}`). If the net is a root clock net, the whole clock is skipped, otherwise only the subnet specified is skipped. Nets marked with `set_dont_touch` are always skipped. |
+ | `-wire_unit` | Minimum unit distance between buffers for a specific wire. If this parameter is omitted, the code gets the value from ten times the height of `-root_buffer`. |
+ 
+ ### Report CTS configuration
+--- a/openroad/cts/src/LatencyBalancer.cpp
++++ b/openroad/cts/src/LatencyBalancer.cpp
+@@ -841,8 +841,12 @@
+                3,
+                " Has a {} dly diff with previous",
+                dlyDiff);
+-    std::vector<std::string> buffersMaster
+-        = computeNumberOfDelayBuffers(dlyDiff, srcX, srcY, sinksInput);
++    // The sinks of a dont_touch net cannot be moved behind delay buffers.
++    std::vector<std::string> buffersMaster;
++    if (!sinksInput.front()->getNet()->isDoNotTouch()) {
++      buffersMaster
++          = computeNumberOfDelayBuffers(dlyDiff, srcX, srcY, sinksInput);
++    }
+     if (!buffersMaster.size()) {
+       sinksInput.insert(sinksInput.end(), children.begin(), children.end());
+       debugPrint(logger_,
+--- a/openroad/cts/src/TritonCTS.cpp
++++ b/openroad/cts/src/TritonCTS.cpp
+@@ -518,6 +518,11 @@
+                   44,
+                   "Skipping net {}, specified by the user...",
+                   driverNet->getName());
++  } else if (driverNet->isDoNotTouch()) {
++    // A tree would disconnect every sink of the net, which odb refuses
++    // (ODB-0372). The nets behind it still get trees of their own.
++    logger_->warn(
++        CTS, 140, "Skipping dont_touch net {}.", driverNet->getName());
+   } else {
+     clockBuilder = initClock(driverNet, clkInputNet, sdcClockName, parent);
+   }
+@@ -1143,6 +1148,18 @@
+     return;
+   }
+ 
++  // Cloning moves sinks off the net and connects the clones to the input nets
++  // of the gate, which odb refuses for dont_touch nets (ODB-0372, ODB-0373).
++  if (clkNet->isDoNotTouch()) {
++    return;
++  }
++  for (odb::dbITerm* iterm : driver->getInst()->getITerms()) {
++    if (iterm->isInputSignal() && iterm->getNet() != nullptr
++        && iterm->getNet()->isDoNotTouch()) {
++      return;
++    }
++  }
++
+   int drvrX, drvrY;
+   driver->getAvgXY(&drvrX, &drvrY);
+   point2pin[{drvrX, drvrY}].push_back(driver);
+--- a/openroad/cts/test/BUILD
++++ b/openroad/cts/test/BUILD
+@@ -67,6 +67,7 @@
+     "colocated_registers",
+     "dangling_clock_inverter",
+     "dont_touch_sink",
++    "dont_touch_net",
+     "dont_touch_skipped_net",
+     "dont_touch_timing_buffer",
+     "hier_dummy_load",
+@@ -176,6 +177,9 @@
+                 "ihp-sg13g2/sg13g2_stdcell.lef",
+                 "check_max_fanout3.def",
+             ],
++            "dont_touch_net": [
++                "gated_clock2.def",
++            ],
+             "dont_touch_sink": [
+                 "16sinks.def",
+             ],
+--- /dev/null
++++ b/openroad/cts/test/dont_touch_net.tcl
+@@ -0,0 +1,45 @@
++# A dont_touch net inside the clock tree. A tree of its own would disconnect
++# its sinks, which odb refuses (ODB-0372). CTS skips the net (CTS-0140) and
++# builds the trees before and behind it.
++source "helpers.tcl"
++read_lef Nangate45/Nangate45.lef
++read_liberty Nangate45/Nangate45_typ.lib
++read_def gated_clock2.def
++
++create_clock -period 5 clk
++set_wire_rc -clock -layer metal3
++set_cts_config -wire_unit 20 \
++  -root_buf CLKBUF_X3 \
++  -buf_list CLKBUF_X3
++
++set block [ord::get_db_block]
++
++proc clock_sinks { net } {
++  set names {}
++  foreach iterm [$net getITerms] {
++    if { [$iterm isInputSignal] } {
++      lappend names [$iterm getName]
++    }
++  }
++  return [lsort $names]
++}
++
++set net [$block findNet gclk1]
++set_dont_touch [get_nets gclk1]
++set sinks_before [clock_sinks $net]
++
++set failed [catch { tee -quiet -variable log { clock_tree_synthesis } } message]
++if { $failed } {
++  puts $log
++  puts $message
++}
++check "CTS completes" { set failed } 0
++check "the dont_touch net is skipped" \
++  { string match {*CTS-0140*gclk1*} $log } 1
++check "the dont_touch net keeps its sinks" { clock_sinks $net } $sinks_before
++check "the tree on clk was built" \
++  { expr { [$block findInst clkbuf_0_clk] != "NULL" } } 1
++check "the tree behind the dont_touch net was built" \
++  { expr { [$block findInst clkbuf_0_gclk2] != "NULL" } } 1
++
++exit_summary

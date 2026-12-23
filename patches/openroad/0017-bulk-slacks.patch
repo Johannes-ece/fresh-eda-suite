@@ -1,0 +1,91 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:02:27 +0000
+Subject: [PATCH] grt: read net slacks without a timer update per net
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+Sta::slack(net) updates the timer for every pin of every net. The
+global router reads the slacks of many nets at once: the required times
+are now updated once, and each net's slack is read from its load paths,
+compared in the order Sta::slack uses, so the value is the same.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/grt/src/fastroute/src/utility.cpp b/openroad/grt/src/fastroute/src/utility.cpp
+index 8cc8da6..1183148 100644
+--- a/openroad/grt/src/fastroute/src/utility.cpp
++++ b/openroad/grt/src/fastroute/src/utility.cpp
+@@ -7,6 +7,7 @@
+ #include <cstdio>
+ #include <limits>
+ #include <map>
++#include <memory>
+ #include <ostream>
+ #include <queue>
+ #include <random>
+@@ -28,6 +29,8 @@
+ #include "sta/Delay.hh"
+ #include "sta/Graph.hh"
+ #include "sta/MinMax.hh"
++#include "sta/Network.hh"
++#include "sta/NetworkClass.hh"
+ #include "sta/Path.hh"
+ #include "sta/Scene.hh"
+ #include "stt/SteinerTreeBuilder.h"
+@@ -754,6 +757,40 @@ float readNetMaxSlack(odb::dbNet* db_net,
+   return sta::delayAsFloat(min_slack);
+ }
+ 
++// The same value as Sta::slack(net, max) once all required times are up to
++// date. Sta::slack updates the timer for every pin of every net, which finds
++// the required times of each endpoint again.
++float readNetSetupSlack(odb::dbNet* db_net,
++                        const sta::dbNetwork* db_network,
++                        const sta::Graph* graph,
++                        const sta::StaState* sta)
++{
++  // The order of the comparisons is that of Sta::slack: delayLess ignores
++  // tiny differences, so another order could return another value.
++  sta::Slack net_slack = sta::MinMax::min()->initValue();
++  std::unique_ptr<sta::NetConnectedPinIterator> pin_iter(
++      db_network->connectedPinIterator(db_network->dbToSta(db_net)));
++  while (pin_iter->hasNext()) {
++    const sta::Pin* pin = pin_iter->next();
++    if (!db_network->isLoad(pin)) {
++      continue;
++    }
++    sta::Slack pin_slack = sta::MinMax::min()->initValue();
++    sta::VertexPathIterator path_iter(
++        graph->pinLoadVertex(pin), nullptr, sta::MinMax::max(), sta);
++    while (path_iter.hasNext()) {
++      const sta::Slack path_slack = path_iter.next()->slack(sta);
++      if (sta::delayLess(path_slack, pin_slack, sta)) {
++        pin_slack = path_slack;
++      }
++    }
++    if (sta::delayLess(pin_slack, net_slack, sta)) {
++      net_slack = pin_slack;
++    }
++  }
++  return sta::delayAsFloat(net_slack);
++}
++
+ }  // namespace
+ 
+ // Update and sort the critical nets. Finally pick a percentage of the
+@@ -1787,10 +1824,13 @@ float FastRouteCore::CalculatePartialSlack()
+   if (auto* estimator = service_registry_->find<est::ParasiticsService>()) {
+     estimator->estimateAllGlobalRouteParasitics(num_threads_);
+   }
++  sta_->ensureGraph();
++  sta_->findRequireds();
+   for (const int& netID : net_ids_) {
+     auto fr_net = nets_[netID];
+     odb::dbNet* db_net = fr_net->getDbNet();
+-    float slack = getNetSlack(db_net);
++    float slack = readNetSetupSlack(
++        db_net, sta_->getDbNetwork(), sta_->graph(), sta_);
+     slacks.push_back(slack);
+     fr_net->setSlack(slack);
+   }

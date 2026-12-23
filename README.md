@@ -88,10 +88,35 @@ Each bundle is smoke-tested in clean `ubuntu:20.04` and `ubuntu:22.04` container
 (patched, PGO), Verilator, Yosys with its slang front end, Magic, Netgen, KLayout (batch use:
 Ruby and Python, no Qt script binding), OpenROAD with OpenSTA (without and with
 `patches/openroad` and `patches/opensta`). `openroad -version` prints the locked commit and the
-patch level, for example `c69772094-fes3-sta6-experimental` for three OpenROAD and six OpenSTA
+patch level, for example `c69772094-fes35-sta7-experimental` for 35 OpenROAD and seven OpenSTA
 patches. The patched OpenROAD bundle is **experimental, not for production layouts**, until the
 layout work that owns its patches clears them; use the baseline OpenROAD bundle. The release
 notes and `tumgrid-tool-builds.yaml` (`experimental: true`) say the same.
+
+The bundles workflow also runs OpenROAD's own regression tests of the modules the patches change
+(grt, cts, rsz, drt, drc, psm, dpl, rcx and OpenSTA) on both builds. Known differences of the
+present queue: the rsz tests `inferred_clock_gator_time_borrow` and `repair_design3_verbose`
+differ from their `.ok` files with the patched build; both match without the four sta patches
+0018, 0019, 0021 and 0030. Their `.ok` files are not changed. Any other failing test fails the
+workflow.
+
+#### OpenROAD: versions and measured gains
+
+| Part | Version |
+|---|---|
+| OpenROAD | `c69772094` (master of 21 December 2026) with `patches/openroad` 0001 to 0005 and the late patches 0006 to 0035 (variant `all13`) |
+| OpenSTA | `480a5f4e7f0c` (the submodule of that commit) with `patches/opensta` 0001 to 0007 |
+| LibreLane | tag `3.1.0rc2` with `patches/librelane` 0001 and 0002, and the plugin `librelane/librelane_plugin_parallel.py` |
+
+Measured by the layout work that owns the patches, on one design of about 36,000 cells, one run
+each; not repeated here:
+
+| What is compared | Before | After |
+|---|---|---|
+| `all13` against the queue without 0034 (`all12`), the steps from global routing on, from the same placement | about 2,300 s | about 1,600 s |
+| Whole flow, 85 steps: the earlier flow against `all12` with the other tool patches of this suite and the LibreLane patches (the gain is not OpenROAD's alone) | 234 min | 57 min |
+| `ParallelClassic` against `Classic`, flow steps 71 to 90 | about 860 s | about 680 s |
+| Whole layout with `all13`, the other tool patches, the LibreLane patches and `ParallelClassic` | | 41 min |
 
 The **formal** bundle (`fes-formal-<Yosys version>-<hash of the member commits>`, members in
 `[bundles.formal]` of `suite.lock` and in its `share/fes-formal/VERSIONS`) holds Yosys,
@@ -153,13 +178,16 @@ option `-sdf-exact` (the first two were also proposed in
 replaces the 19 commits of the fork branch `claude/sdf-speed-3`, whose patch "elab: implement
 simple module path conditions as one UDP" gave conditional module paths a wrong delay. The
 commits of the new queue are not yet on a fork branch, so the patch files are the source (an
-exception to the first rule above). And
-[`patches/openroad`](patches/openroad), the three detailed-router and DRC commits of the fork
-branch `claude/speedup-master`, which sits on the locked OpenROAD commit, and
-[`patches/opensta`](patches/opensta), the six timing-search commits of the OpenSTA fork branch
-`claude/speedup-openroad`, which sits on that commit's OpenSTA submodule, and
-[`patches/magic`](patches/magic), one DRC speed-up (the file is the source). The list is in
-[`patches/README.md`](patches/README.md).
+exception to the first rule above). And the OpenROAD queue of the variant `all13`:
+[`patches/openroad`](patches/openroad) 0001 to 0005, the detailed-router, DRC and global-router
+commits of the fork branch `claude/speedup-next`, which sits on the locked OpenROAD commit;
+[`patches/opensta`](patches/opensta), the seven timing-search commits of the OpenSTA fork
+branch `claude/build-sta3`, which sits on that commit's OpenSTA submodule; and
+`patches/openroad` 0006 to 0035, 30 plain diffs applied last (`late_patches`; no fork branch,
+another exception). [`patches/magic`](patches/magic) holds one DRC speed-up (the file is the
+source), [`patches/librelane`](patches/librelane) the two patches that let LibreLane 3.1.0rc2
+run this OpenROAD, and [`librelane/`](librelane) a LibreLane plugin that runs independent
+steps side by side. The list is in [`patches/README.md`](patches/README.md).
 
 ### Icarus with PGO and LTO
 

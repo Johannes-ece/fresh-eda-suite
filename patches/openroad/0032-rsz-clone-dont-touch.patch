@@ -1,0 +1,127 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:00:23 +0000
+Subject: [PATCH] rsz: do not clone a gate with an input on a dont_touch net
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+A clone is connected to the input nets of the gate, which odb refuses
+for a dont_touch net (ODB-0373), and repair_timing stopped.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/rsz/src/move/CloneGenerator.cc b/openroad/rsz/src/move/CloneGenerator.cc
+index e906ee96b..e761d258e 100644
+--- a/openroad/rsz/src/move/CloneGenerator.cc
++++ b/openroad/rsz/src/move/CloneGenerator.cc
+@@ -17,12 +17,14 @@
+ #include "db_sta/dbSta.hh"
+ #include "odb/geom.h"
+ #include "rsz/Resizer.hh"
++#include "odb/db.h"
+ #include "sta/Delay.hh"
+ #include "sta/Graph.hh"
+ #include "sta/GraphClass.hh"
+ #include "sta/Liberty.hh"
+ #include "sta/Network.hh"
+ #include "sta/Path.hh"
++#include "sta/PortDirection.hh"
+ #include "sta/Transition.hh"
+ #include "utl/Logger.h"
+ 
+@@ -94,6 +96,27 @@ bool resolveDriverTarget(Resizer& resizer,
+     return false;
+   }
+ 
++  // The inputs of the clone are connected to the input nets of the driver.
++  std::unique_ptr<sta::InstancePinIterator> pin_iter{
++      resizer.network()->pinIterator(drvr_inst)};
++  while (pin_iter->hasNext()) {
++    const sta::Pin* pin = pin_iter->next();
++    if (!resizer.network()->direction(pin)->isInput()) {
++      continue;
++    }
++    const odb::dbNet* net = resizer.dbNetwork()->flatNet(pin);
++    if (net != nullptr && net->isDoNotTouch()) {
++      debugPrint(resizer.logger(),
++                 RSZ,
++                 "clone_move",
++                 2,
++                 "REJECT CloneMove {}: Input net {} is \"don't touch\"",
++                 resizer.network()->pathName(drvr_pin),
++                 net->getName());
++      return false;
++    }
++  }
++
+   parent = resizer.dbNetwork()->getOwningInstanceParent(drvr_pin);
+   original_cell = resizer.network()->libertyCell(drvr_inst);
+   return parent != nullptr && original_cell != nullptr;
+diff --git a/openroad/rsz/test/BUILD b/openroad/rsz/test/BUILD
+index 96ab6ffdf..0a910c8e3 100644
+--- a/openroad/rsz/test/BUILD
++++ b/openroad/rsz/test/BUILD
+@@ -379,6 +379,7 @@ TESTS = [
+ 
+ PASSFAIL_TESTS = [
+     "remove_buffers_nomatch",
++    "repair_setup_clone_dont_touch_input",
+     "repair_setup_capture_vt_parallel_eval",
+     "repair_setup_crit_vt_capture",
+     "repair_slew_clk_data_path_vt",
+@@ -403,6 +404,7 @@ ALL_TESTS = TESTS + PASSFAIL_TESTS
+ 
+ # PASSFAIL tests that assert their own results and have no .ok to diff.
+ SELF_CHECKING_TESTS = [
++    "repair_setup_clone_dont_touch_input",
+     "repair_design_fixed_driver",
+     "repair_design_polygon_core",
+     "repair_design_polygon_core_narrow",
+diff --git a/openroad/rsz/test/repair_setup_clone_dont_touch_input.tcl b/openroad/rsz/test/repair_setup_clone_dont_touch_input.tcl
+new file mode 100644
+index 000000000..7ba4610b2
+--- /dev/null
++++ b/openroad/rsz/test/repair_setup_clone_dont_touch_input.tcl
+@@ -0,0 +1,42 @@
++# CloneMove has to skip a gate with an input on a dont_touch net, since its
++# clone would have to be connected to that net (ODB-0373).
++source "helpers.tcl"
++source "hi_fanout.tcl"
++
++set def_filename [make_result_file "repair_setup_clone_dont_touch_input.def"]
++write_clone_test_def $def_filename NAND2_X4 150
++
++read_liberty Nangate45/Nangate45_typ.lib
++read_lef Nangate45/Nangate45.lef
++read_def $def_filename
++create_clock -period 0.1 clk1
++set_driving_cell -lib_cell BUF_X1 [all_inputs]
++set_max_fanout 200 [current_design]
++
++source Nangate45/Nangate45.vars
++source Nangate45/Nangate45.rc
++set_wire_rc -signal -layer $wire_rc_layer
++set_wire_rc -clock -layer $wire_rc_layer_clk
++set_dont_use $dont_use
++estimate_parasitics -placement
++
++set gates {}
++foreach inst [[ord::get_db_block] getInsts] {
++  if { [[$inst getMaster] getName] == "NAND2_X4" } {
++    lappend gates $inst
++  }
++}
++check "one gate to clone" { llength $gates } 1
++set_dont_touch [get_nets -of_objects [get_pins [[lindex $gates 0] getName]/A1]]
++
++repair_timing -setup -sequence "clone" -skip_last_gasp -repair_tns 100
++
++set clones 0
++foreach inst [[ord::get_db_block] getInsts] {
++  if { [string match "NAND2_*" [[$inst getMaster] getName]] } {
++    incr clones
++  }
++}
++check "the gate is not cloned" { set clones } 1
++
++exit_summary

@@ -1,0 +1,92 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:13:54 +0000
+Subject: [PATCH] psm: a strap across a macro blockage is not a short
+Upstream-PR: none
+Patch-Branch: none (the patch file is the source)
+
+A power strap can join two supply pins of a macro across an obstruction
+of the macro. It is still reported, but no longer counted as a short
+that fails the connectivity check, and it does not use up the entries
+of the real shorts.
+
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+
+diff --git a/openroad/psm/src/ir_short.h b/openroad/psm/src/ir_short.h
+index d327f37..cd95e42 100644
+--- a/openroad/psm/src/ir_short.h
++++ b/openroad/psm/src/ir_short.h
+@@ -36,6 +36,8 @@ class IRShort
+ 
+   odb::dbTechLayer* getLayer() const { return layer_; }
+   const odb::Polygon& getShape() const { return shape_; }
++  // The shape is on a blockage of a cell, not on metal of another net.
++  virtual bool isCellObstruction() const { return false; }
+ 
+   void report(odb::dbNet* net, utl::Logger* logger, double dbu) const;
+   void commit(odb::dbNet* net,
+@@ -76,6 +78,8 @@ class IRShortInst : public IRShort
+               const odb::Polygon& shape,
+               odb::dbInst* inst);
+ 
++  bool isCellObstruction() const override { return true; }
++
+  protected:
+   std::string describe() const override;
+   void addSources(odb::dbMarker* marker) const override;
+diff --git a/openroad/psm/src/ir_solver.cpp b/openroad/psm/src/ir_solver.cpp
+index a5fc8b6..fc73e90 100644
+--- a/openroad/psm/src/ir_solver.cpp
++++ b/openroad/psm/src/ir_solver.cpp
+@@ -294,7 +294,11 @@ bool IRSolver::check(bool check_bterms,
+     }
+     if (!checkShort(check_placed)) {
+       reportShortedNodes(marker_transform);
+-      connected_ = false;
++      // A power strap can join two supply pins of a macro across a blockage
++      // of the macro. That is reported, but it is not a short.
++      if (shorts_.size() > obstruction_short_count_) {
++        connected_ = false;
++      }
+     }
+   }
+ 
+@@ -672,7 +676,16 @@ void IRSolver::reportShortedNodes(
+ 
+ bool IRSolver::addShort(std::unique_ptr<IRShort> short_entry)
+ {
+-  if (shorts_.size() >= kMaxShortEntries) {
++  if (short_entry->isCellObstruction()) {
++    // Does not use up the entries of the real shorts.
++    if (obstruction_short_count_ < kMaxShortEntries) {
++      obstruction_short_count_++;
++      shorts_.push_back(std::move(short_entry));
++    }
++    return true;
++  }
++
++  if (shorts_.size() - obstruction_short_count_ >= kMaxShortEntries) {
+     return false;
+   }
+ 
+@@ -687,6 +700,7 @@ bool IRSolver::checkShort(bool check_placed)
+       logger_, utl::PSM, "timer", 1, "Check short: {}");
+ 
+   shorts_.clear();
++  obstruction_short_count_ = 0;
+ 
+   // Build the tree of every layer the net holds shapes on up front, a
+   // layer without a tree has nothing for the objects below to short to
+diff --git a/openroad/psm/src/ir_solver.h b/openroad/psm/src/ir_solver.h
+index 1c77958..320d589 100644
+--- a/openroad/psm/src/ir_solver.h
++++ b/openroad/psm/src/ir_solver.h
+@@ -297,6 +297,8 @@ class IRSolver
+   std::map<sta::Scene*, ValueNodeMap<Current>> currents_;
+ 
+   std::vector<std::unique_ptr<IRShort>> shorts_;
++  // The entries of shorts_ on cell obstructions.
++  std::size_t obstruction_short_count_ = 0;
+   odb::PtrMap<odb::dbTechLayer, IRNetwork::ShapeTree> short_check_trees_;
+ 
+   static constexpr Current kSpiceFileMinCurrent = 1e-18;
